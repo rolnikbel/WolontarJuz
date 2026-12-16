@@ -1,6 +1,7 @@
-// Prawdziwa mapa ulic Warszawy oparta o Leaflet + OpenStreetMap (CartoDB Dark Matter)
+// Minimalistyczna, prawdziwa mapa wektorowa Warszawy (MapLibre GL + OpenFreeMap, 5 kolorów, bez klucza API)
 window.WoloMap = (function () {
-  const WARSAW_CENTER = [52.2297, 21.0122];
+  const WARSAW_CENTER = [21.0122, 52.2297]; // [lng, lat]
+  let cachedStylePromise = null;
 
   function escapeHtml(str) {
     return String(str || '')
@@ -8,6 +9,92 @@ window.WoloMap = (function () {
       .replace(/</g, '&lt;')
       .replace(/>/g, '&gt;')
       .replace(/"/g, '&quot;');
+  }
+
+  function getMinimalStyle() {
+    if (cachedStylePromise) return cachedStylePromise;
+    cachedStylePromise = fetch('https://tiles.openfreemap.org/styles/dark')
+      .then((res) => res.json())
+      .then((style) => {
+        // Zostawiamy wyłącznie czyste tło, rzekę, parki, drogi i dyskretne etykiety dzielnic/głównych ulic
+        const cleanLayers = [];
+        for (const layer of style.layers || []) {
+          const id = layer.id || '';
+          const srcLayer = layer['source-layer'] || '';
+
+          if (layer.type === 'background') {
+            cleanLayers.push({
+              ...layer,
+              paint: { 'background-color': '#0D1510' },
+            });
+            continue;
+          }
+
+          if (srcLayer === 'water' && layer.type === 'fill') {
+            cleanLayers.push({
+              ...layer,
+              paint: { 'fill-color': '#102930' },
+            });
+            continue;
+          }
+
+          if (srcLayer === 'waterway' && layer.type === 'line') {
+            cleanLayers.push({
+              ...layer,
+              paint: {
+                ...layer.paint,
+                'line-color': '#102930',
+              },
+            });
+            continue;
+          }
+
+          if ((id === 'landuse_park' || id === 'landcover_wood') && layer.type === 'fill') {
+            cleanLayers.push({
+              ...layer,
+              paint: {
+                'fill-color': '#11241A',
+                'fill-opacity': 0.85,
+              },
+            });
+            continue;
+          }
+
+          if (srcLayer === 'transportation' && layer.type === 'line') {
+            if (id.includes('casing') || id.includes('pier') || id.includes('path')) continue;
+            const isMajor = id.includes('major') || id.includes('motorway');
+            cleanLayers.push({
+              ...layer,
+              paint: {
+                ...layer.paint,
+                'line-color': isMajor ? '#284D39' : '#1B3526',
+              },
+            });
+            continue;
+          }
+
+          if (
+            layer.type === 'symbol' &&
+            (srcLayer === 'place' || srcLayer === 'water_name' || id.includes('highway_name_major'))
+          ) {
+            cleanLayers.push({
+              ...layer,
+              paint: {
+                ...(layer.paint || {}),
+                'text-color': '#6F8578',
+                'text-halo-color': '#0D1510',
+                'text-halo-width': 1.4,
+              },
+            });
+          }
+        }
+
+        return {
+          ...style,
+          layers: cleanLayers,
+        };
+      });
+    return cachedStylePromise;
   }
 
   function create(container, options = {}) {
@@ -46,62 +133,65 @@ window.WoloMap = (function () {
     const shell = container.querySelector('.map-shell');
     const canvasEl = container.querySelector('.leaflet-map-canvas');
 
-    if (typeof window.L === 'undefined') {
+    if (typeof window.maplibregl === 'undefined') {
       canvasEl.innerHTML =
-        '<div style="display:grid;place-items:center;height:100%;color:var(--ink-muted);font-size:13px;">Nie udało się załadować biblioteki mapy (brak połączenia).</div>';
+        '<div style="display:grid;place-items:center;height:100%;color:var(--ink-muted);font-size:13px;">Nie udało się załadować biblioteki mapy.</div>';
       return { update() {}, focusLocation() {} };
     }
 
-    const L = window.L;
-    const map = L.map(canvasEl, {
-      center: WARSAW_CENTER,
-      zoom: options.compact ? 12 : 13,
-      zoomControl: false,
-      attributionControl: true,
-    });
+    const maplibregl = window.maplibregl;
+    let map = null;
+    let mapReady = false;
+    let activeMarkers = [];
+    let destroyed = false;
 
-    // Prawdziwe kafelki OpenStreetMap (w 100% darmowe, bez klucza API)
-    L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
-      attribution: '&copy; OpenStreetMap',
-      maxZoom: 19,
-    }).addTo(map);
+    function clearDomMarkers() {
+      activeMarkers.forEach((m) => m.remove());
+      activeMarkers = [];
+    }
 
-    const layerGroup = L.layerGroup().addTo(map);
-
-    function renderLayers(fitInitial = false) {
-      layerGroup.clearLayers();
+    function renderOverlays(fitInitial = false) {
+      if (!map || !mapReady || destroyed) return;
+      clearDomMarkers();
       const boundsPoints = [];
 
-      // 1. Trasa między wolontariuszem a instytucją
+      // 1. Trasa GeoJSON (linia przerywana)
+      const routeSource = map.getSource('wolo-route');
       if (state.route && state.route.from && state.route.to) {
-        const fromPt = [state.route.from.lat, state.route.from.lng];
-        const toPt = [state.route.to.lat, state.route.to.lng];
-        L.polyline([fromPt, toPt], {
-          color: '#34D399',
-          weight: 3,
-          opacity: 0.9,
-          dashArray: '7 6',
-        }).addTo(layerGroup);
+        const fromPt = [state.route.from.lng, state.route.from.lat];
+        const toPt = [state.route.to.lng, state.route.to.lat];
+        const geojson = {
+          type: 'Feature',
+          geometry: {
+            type: 'LineString',
+            coordinates: [fromPt, toPt],
+          },
+        };
+        if (routeSource) {
+          routeSource.setData(geojson);
+        }
 
         if (state.route.label) {
-          const midLat = (fromPt[0] + toPt[0]) / 2;
-          const midLng = (fromPt[1] + toPt[1]) / 2;
-          L.marker([midLat, midLng], {
-            interactive: false,
-            icon: L.divIcon({
-              className: 'wolo-div-icon',
-              html: `<div class="wolo-route-pill">${escapeHtml(state.route.label)}</div>`,
-              iconSize: [0, 0],
-            }),
-          }).addTo(layerGroup);
+          const midLng = (fromPt[0] + toPt[0]) / 2;
+          const midLat = (fromPt[1] + toPt[1]) / 2;
+          const pillEl = document.createElement('div');
+          pillEl.className = 'wolo-route-pill';
+          pillEl.textContent = state.route.label;
+          const pillMarker = new maplibregl.Marker({ element: pillEl, anchor: 'center' })
+            .setLngLat([midLng, midLat])
+            .addTo(map);
+          activeMarkers.push(pillMarker);
         }
+      } else if (routeSource) {
+        routeSource.setData({ type: 'FeatureCollection', features: [] });
       }
 
       // 2. Markery instytucji / zleceń
       state.markers.forEach((m) => {
         if (!m.location) return;
-        const pt = [m.location.lat, m.location.lng];
+        const pt = [m.location.lng, m.location.lat];
         boundsPoints.push(pt);
+
         const isSelected = m.id === state.selectedId;
         const isUrgent = m.urgency === 'pilne' && m.status === 'oczekujace';
         const circleCls = isSelected ? 'selected' : isUrgent ? 'urgent' : '';
@@ -112,118 +202,145 @@ window.WoloMap = (function () {
             : m.badgeText
           : '';
 
-        const marker = L.marker(pt, {
-          zIndexOffset: isSelected ? 500 : isUrgent ? 250 : 100,
-          icon: L.divIcon({
-            className: 'wolo-div-icon',
-            html: `
-              <div class="wolo-pin-wrap">
-                <div class="wolo-pin-circle ${circleCls}">
-                  ${icon(m.icon || 'building', isSelected ? 15 : 13)}
-                </div>
-                ${shortLabel ? `<div class="wolo-pin-label ${labelCls}">${escapeHtml(shortLabel)}</div>` : ''}
-              </div>
-            `,
-            iconSize: [0, 0],
-          }),
-        }).addTo(layerGroup);
+        const el = document.createElement('div');
+        el.className = 'wolo-pin-wrap';
+        el.style.cursor = 'pointer';
+        el.innerHTML = `
+          <div class="wolo-pin-circle ${circleCls}">
+            ${icon(m.icon || 'building', isSelected ? 15 : 13)}
+          </div>
+          ${shortLabel ? `<div class="wolo-pin-label ${labelCls}">${escapeHtml(shortLabel)}</div>` : ''}
+        `;
 
         if (state.onSelectMarker) {
-          marker.on('click', () => {
+          el.addEventListener('click', (e) => {
+            e.stopPropagation();
             state.selectedId = m.id;
-            renderLayers(false);
+            renderOverlays(false);
             state.onSelectMarker(m.id);
           });
         }
+
+        const marker = new maplibregl.Marker({ element: el, anchor: 'top', offset: [0, -14] })
+          .setLngLat(pt)
+          .addTo(map);
+        marker.getElement().style.zIndex = isSelected ? '5' : isUrgent ? '3' : '2';
+        activeMarkers.push(marker);
       });
 
       // 3. Wybrana lokalizacja w trybie pickMode
       if (state.pickedLocation) {
-        const pt = [state.pickedLocation.lat, state.pickedLocation.lng];
+        const pt = [state.pickedLocation.lng, state.pickedLocation.lat];
         boundsPoints.push(pt);
-        L.marker(pt, {
-          zIndexOffset: 600,
-          icon: L.divIcon({
-            className: 'wolo-div-icon',
-            html: `
-              <div class="wolo-vol-wrap">
-                <div class="wolo-vol-tag">Punkt zbiórki</div>
-                <div class="wolo-vol-dot"></div>
-              </div>
-            `,
-            iconSize: [0, 0],
-          }),
-        }).addTo(layerGroup);
+        const el = document.createElement('div');
+        el.className = 'wolo-vol-wrap';
+        el.innerHTML = `
+          <div class="wolo-vol-tag">Punkt zbiórki</div>
+          <div class="wolo-vol-dot"></div>
+        `;
+        const marker = new maplibregl.Marker({ element: el, anchor: 'bottom', offset: [0, 9] })
+          .setLngLat(pt)
+          .addTo(map);
+        marker.getElement().style.zIndex = '6';
+        activeMarkers.push(marker);
       }
 
       // 4. Pozycja wolontariusza
       if (state.volunteerLocation) {
-        const pt = [state.volunteerLocation.lat, state.volunteerLocation.lng];
+        const pt = [state.volunteerLocation.lng, state.volunteerLocation.lat];
         boundsPoints.push(pt);
-        L.marker(pt, {
-          zIndexOffset: 700,
-          icon: L.divIcon({
-            className: 'wolo-div-icon',
-            html: `
-              <div class="wolo-vol-wrap">
-                <div class="wolo-vol-tag">${escapeHtml(options.volunteerLabel || 'Wolontariusz')}</div>
-                <div class="wolo-vol-dot"></div>
-              </div>
-            `,
-            iconSize: [0, 0],
-          }),
-        }).addTo(layerGroup);
+        const el = document.createElement('div');
+        el.className = 'wolo-vol-wrap';
+        el.innerHTML = `
+          <div class="wolo-vol-tag">${escapeHtml(options.volunteerLabel || 'Wolontariusz')}</div>
+          <div class="wolo-vol-dot"></div>
+        `;
+        const marker = new maplibregl.Marker({ element: el, anchor: 'bottom', offset: [0, 9] })
+          .setLngLat(pt)
+          .addTo(map);
+        marker.getElement().style.zIndex = '7';
+        activeMarkers.push(marker);
       }
 
       if (fitInitial && boundsPoints.length > 0) {
         if (boundsPoints.length === 1) {
-          map.setView(boundsPoints[0], 14, { animate: false });
+          map.jumpTo({ center: boundsPoints[0], zoom: 13.5 });
         } else {
-          map.fitBounds(boundsPoints, { padding: [46, 46], maxZoom: 14, animate: false });
+          const bounds = new maplibregl.LngLatBounds(boundsPoints[0], boundsPoints[0]);
+          boundsPoints.forEach((p) => bounds.extend(p));
+          map.fitBounds(bounds, { padding: 54, maxZoom: 13.5, duration: 0 });
         }
       }
     }
 
-    if (state.pickMode) {
-      map.on('click', (e) => {
-        const coords = {
-          lat: +e.latlng.lat.toFixed(5),
-          lng: +e.latlng.lng.toFixed(5),
-        };
-        state.pickedLocation = coords;
-        renderLayers(false);
-        if (state.onPickLocation) state.onPickLocation(coords);
+    getMinimalStyle()
+      .then((cleanStyle) => {
+        if (destroyed || !canvasEl.isConnected) return;
+        map = new maplibregl.Map({
+          container: canvasEl,
+          style: cleanStyle,
+          center: WARSAW_CENTER,
+          zoom: options.compact ? 11.4 : 12.2,
+          attributionControl: true,
+        });
+
+        map.on('load', () => {
+          if (destroyed) return;
+          map.addSource('wolo-route', {
+            type: 'geojson',
+            data: { type: 'FeatureCollection', features: [] },
+          });
+          map.addLayer({
+            id: 'wolo-route-line',
+            type: 'line',
+            source: 'wolo-route',
+            paint: {
+              'line-color': '#34D399',
+              'line-width': 2.5,
+              'line-dasharray': [2.5, 2],
+            },
+          });
+          mapReady = true;
+          renderOverlays(true);
+        });
+
+        if (state.pickMode) {
+          map.on('click', (e) => {
+            const coords = {
+              lat: +e.lngLat.lat.toFixed(5),
+              lng: +e.lngLat.lng.toFixed(5),
+            };
+            state.pickedLocation = coords;
+            renderOverlays(false);
+            if (state.onPickLocation) state.onPickLocation(coords);
+          });
+        }
+      })
+      .catch(() => {
+        canvasEl.innerHTML =
+          '<div style="display:grid;place-items:center;height:100%;color:var(--ink-muted);font-size:13px;">Nie udało się wczytać mapy.</div>';
       });
-    }
 
     shell.querySelectorAll('.map-ctrl-btn').forEach((btn) => {
       btn.addEventListener('click', () => {
+        if (!map) return;
         const act = btn.dataset.act;
-        if (act === 'zoom-in') map.zoomIn();
-        if (act === 'zoom-out') map.zoomOut();
+        if (act === 'zoom-in') map.zoomIn({ duration: 200 });
+        if (act === 'zoom-out') map.zoomOut({ duration: 200 });
         if (act === 'reset') {
-          map.setView(WARSAW_CENTER, options.compact ? 12 : 13);
+          map.easeTo({ center: WARSAW_CENTER, zoom: options.compact ? 11.4 : 12.2, duration: 300 });
         }
       });
     });
 
-    renderLayers(true);
-
-    // Upewnij się, że kafelki wypełniają kontener po wyrenderowaniu DOM
-    setTimeout(() => {
-      try {
-        map.invalidateSize();
-      } catch {}
-    }, 120);
-
     return {
       update(next = {}) {
         Object.assign(state, next);
-        renderLayers(false);
+        renderOverlays(false);
       },
       focusLocation(loc) {
-        if (!loc) return;
-        map.setView([loc.lat, loc.lng], Math.max(map.getZoom(), 14));
+        if (!map || !loc) return;
+        map.easeTo({ center: [loc.lng, loc.lat], zoom: Math.max(map.getZoom(), 13.5), duration: 300 });
       },
     };
   }

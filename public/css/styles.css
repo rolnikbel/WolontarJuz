@@ -1410,36 +1410,33 @@ h1, h2, h3, h4 {
   z-index: 1;
 }
 
-.leaflet-tile-pane {
-  filter: invert(100%) hue-rotate(155deg) brightness(86%) contrast(94%) saturate(65%);
-}
-
-.leaflet-map-canvas.pick-mode {
+.leaflet-map-canvas.pick-mode,
+.leaflet-map-canvas.pick-mode .maplibregl-canvas {
   cursor: crosshair !important;
 }
 
-.leaflet-control-attribution {
+.maplibregl-ctrl-attrib {
   background: rgba(11, 15, 12, 0.72) !important;
   color: var(--ink-faint) !important;
   font-size: 10px !important;
   border-top-left-radius: 6px;
 }
 
-.leaflet-control-attribution a {
+.maplibregl-ctrl-attrib a {
   color: var(--ink-muted) !important;
 }
 
 .wolo-div-icon {
   background: transparent;
   border: none;
+  cursor: pointer;
 }
 
 .wolo-pin-wrap {
-  position: relative;
-  display: flex;
+  display: inline-flex;
+  width: max-content;
   flex-direction: column;
   align-items: center;
-  transform: translate(-50%, -50%);
 }
 
 .wolo-pin-circle {
@@ -1495,11 +1492,10 @@ h1, h2, h3, h4 {
 }
 
 .wolo-vol-wrap {
-  position: relative;
-  display: flex;
+  display: inline-flex;
+  width: max-content;
   flex-direction: column;
   align-items: center;
-  transform: translate(-50%, -50%);
 }
 
 .wolo-vol-dot {
@@ -1531,7 +1527,6 @@ h1, h2, h3, h4 {
   padding: 2px 8px;
   border-radius: 6px;
   white-space: nowrap;
-  transform: translate(-50%, -50%);
   box-shadow: 0 2px 8px rgba(0, 0, 0, 0.45);
 }
 
