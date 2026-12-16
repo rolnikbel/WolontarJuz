@@ -15,6 +15,11 @@ function broadcast(event, payload) {
 
 module.exports = async (req, res) => {
   const urlObj = new URL(req.url, `https://${req.headers.host || 'localhost'}`);
+  const apiPath = urlObj.searchParams.get('__api_path');
+  if (apiPath) {
+    urlObj.searchParams.delete('__api_path');
+    urlObj.pathname = apiPath;
+  }
 
   if (req.method === 'GET' && urlObj.pathname === '/api/events') {
     res.writeHead(200, {
