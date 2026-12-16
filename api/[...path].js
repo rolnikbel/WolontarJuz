@@ -15,10 +15,11 @@ function broadcast(event, payload) {
 
 module.exports = async (req, res) => {
   const urlObj = new URL(req.url, `https://${req.headers.host || 'localhost'}`);
-  const apiPath = urlObj.searchParams.get('__api_path');
-  if (apiPath) {
-    urlObj.searchParams.delete('__api_path');
-    urlObj.pathname = apiPath;
+
+  // Na wypadek gdyby Vercel przekazał ścieżkę przez parametr catch-all [...path]
+  if (urlObj.pathname === '/api/[...path]' && req.query && req.query.path) {
+    const parts = Array.isArray(req.query.path) ? req.query.path : [req.query.path];
+    urlObj.pathname = '/api/' + parts.join('/');
   }
 
   if (req.method === 'GET' && urlObj.pathname === '/api/events') {
