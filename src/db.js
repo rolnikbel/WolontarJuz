@@ -3,7 +3,9 @@ const path = require('path');
 const crypto = require('crypto');
 const { hashPassword, SESSION_TTL_MS } = require('./auth');
 
-const DATA_DIR = path.join(__dirname, '..', 'data');
+const DATA_DIR = process.env.VERCEL
+  ? '/tmp/wolontarjuz-data'
+  : path.join(__dirname, '..', 'data');
 const DB_PATH = path.join(DATA_DIR, 'database.json');
 
 const CATEGORIES = [
