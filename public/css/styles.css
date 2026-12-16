@@ -1400,7 +1400,139 @@ h1, h2, h3, h4 {
 }
 
 .map-shell.compact {
-  height: 370px;
+  height: 390px;
+}
+
+.leaflet-map-canvas {
+  width: 100%;
+  height: 100%;
+  background: #0D1510;
+  z-index: 1;
+}
+
+.leaflet-tile-pane {
+  filter: invert(100%) hue-rotate(155deg) brightness(86%) contrast(94%) saturate(65%);
+}
+
+.leaflet-map-canvas.pick-mode {
+  cursor: crosshair !important;
+}
+
+.leaflet-control-attribution {
+  background: rgba(11, 15, 12, 0.72) !important;
+  color: var(--ink-faint) !important;
+  font-size: 10px !important;
+  border-top-left-radius: 6px;
+}
+
+.leaflet-control-attribution a {
+  color: var(--ink-muted) !important;
+}
+
+.wolo-div-icon {
+  background: transparent;
+  border: none;
+}
+
+.wolo-pin-wrap {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  transform: translate(-50%, -50%);
+}
+
+.wolo-pin-circle {
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  background: #102319;
+  border: 2px solid #9AA8A0;
+  color: #F3F6F4;
+  display: grid;
+  place-items: center;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.45);
+  transition: transform 140ms var(--ease);
+}
+
+.wolo-pin-circle:hover {
+  transform: scale(1.1);
+}
+
+.wolo-pin-circle.urgent {
+  border-color: #F87171;
+  color: #F87171;
+}
+
+.wolo-pin-circle.selected {
+  width: 32px;
+  height: 32px;
+  background: #34D399;
+  border-color: #071910;
+  color: #071910;
+}
+
+.wolo-pin-label {
+  margin-top: 4px;
+  background: rgba(16, 35, 25, 0.94);
+  border: 1px solid rgba(167, 243, 208, 0.24);
+  color: #F3F6F4;
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: 6px;
+  white-space: nowrap;
+  max-width: 145px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.4);
+}
+
+.wolo-pin-label.selected {
+  background: #34D399;
+  border-color: #34D399;
+  color: #071910;
+}
+
+.wolo-vol-wrap {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  transform: translate(-50%, -50%);
+}
+
+.wolo-vol-dot {
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: #34D399;
+  border: 3px solid #0B0F0C;
+  box-shadow: 0 0 0 5px rgba(52, 211, 153, 0.25);
+}
+
+.wolo-vol-tag {
+  margin-bottom: 5px;
+  background: #34D399;
+  color: #071910;
+  font-size: 10px;
+  font-weight: 700;
+  padding: 2px 7px;
+  border-radius: 6px;
+  white-space: nowrap;
+}
+
+.wolo-route-pill {
+  background: #102319;
+  border: 1px solid rgba(167, 243, 208, 0.32);
+  color: #F3F6F4;
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: 6px;
+  white-space: nowrap;
+  transform: translate(-50%, -50%);
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.45);
 }
 
 .map-svg {
