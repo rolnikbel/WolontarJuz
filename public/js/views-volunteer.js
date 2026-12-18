@@ -1,5 +1,5 @@
 window.WoloViewsVolunteer = (function () {
-  const { esc, initials, statusMeta, urgencyMeta, timeAgo, formatDateTime, renderStars, toast, openRatingModal, openCertificateModal, mountChat } = window.WoloUI;
+  const { esc, initials, statusMeta, urgencyMeta, timeAgo, formatDateTime, renderStars, toast, openRatingModal, openCertificateModal, mountChat, openReportProblemModal, mountAccountSettingsExtras } = window.WoloUI;
   const { icon } = window.WoloIcons;
 
   let routeSimTimer = null;
@@ -22,9 +22,12 @@ window.WoloViewsVolunteer = (function () {
     const activeMission = requests.find(
       (r) => r.volunteerId === user.id && ['przyjete', 'w_drodze', 'na_miejscu'].includes(r.status)
     );
+    const awaitingConfirmMissions = requests.filter(
+      (r) => r.volunteerId === user.id && r.status === 'do_potwierdzenia'
+    );
     const openRequests = requests.filter((r) => r.status === 'oczekujace');
     const historyRequests = requests.filter(
-      (r) => r.volunteerId === user.id && ['zakonczone', 'anulowane'].includes(r.status)
+      (r) => r.volunteerId === user.id && ['do_potwierdzenia', 'zakonczone', 'sporne', 'anulowane'].includes(r.status)
     );
 
     if (tab === 'history') {
@@ -67,6 +70,19 @@ window.WoloViewsVolunteer = (function () {
             </div>
             <button type="button" id="toggle-online-btn" class="switch ${user.online ? 'on' : ''}" aria-label="Przełącz status dostępności"></button>
           </div>
+
+          ${
+            awaitingConfirmMissions.length
+              ? `<div class="panel" style="padding:13px 15px;border-color:var(--accent-amber-border);background:var(--accent-amber-bg);">
+                   <div style="display:flex;align-items:center;gap:8px;font-weight:600;font-size:13.5px;color:var(--accent-amber);margin-bottom:4px;">
+                     ${icon('clock', 15)} Oczekuje na potwierdzenie (${awaitingConfirmMissions.length})
+                   </div>
+                   <div style="font-size:12.5px;color:var(--ink-secondary);">
+                     Zgłosiłeś wykonanie pracy przy: <strong>${esc(awaitingConfirmMissions[0].title)}</strong>. Godziny zostaną doliczone po potwierdzeniu przez zgłaszającego.
+                   </div>
+                 </div>`
+              : ''
+          }
 
           ${activeMission ? renderActiveMissionCard(activeMission) : renderNearbyFeed(filteredOpen, categories, filterCategory, filterUrgency, selectedId)}
         </div>
@@ -146,23 +162,9 @@ window.WoloViewsVolunteer = (function () {
       badgeText: r.institution?.name || r.district,
     }));
 
-    const volLoc = activeMission?.volunteerLocation || user.location;
-    const routeTarget = activeMission || selectedMission;
-    const route =
-      routeTarget && volLoc
-        ? {
-            from: volLoc,
-            to: routeTarget.location,
-            label: `${routeTarget.distanceKm ?? '1.5'} KM · ${routeTarget.estimatedEta ?? 10} MIN`,
-          }
-        : null;
-
-    const mapInstance = WoloMap.create(mapContainer, {
+    WoloMap.create(mapContainer, {
       markers,
       selectedId: selectedMission?.id,
-      volunteerLocation: volLoc,
-      volunteerLabel: 'TWOJA POZYCJA',
-      route,
       hint: activeMission
         ? `AKTYWNE ZLECENIE · ${statusMeta(activeMission.status).label.toUpperCase()}`
         : 'WYBIERZ PUNKT NA MAPIE LUB Z LISTY',
@@ -173,10 +175,6 @@ window.WoloViewsVolunteer = (function () {
         }
       },
     });
-
-    if (activeMission && activeMission.status === 'w_drodze' && mapInstance) {
-      startRouteSimulation(activeMission, mapInstance);
-    }
   }
 
   function renderNearbyFeed(list, categories, filterCategory, filterUrgency, selectedId) {
@@ -316,7 +314,7 @@ window.WoloViewsVolunteer = (function () {
     } else if (m.status === 'w_drodze') {
       primaryBtn = `<button type="button" class="btn btn-emerald btn-lg btn-block" id="btn-step-next" data-next="na_miejscu">${icon('map-pin', 14)} Potwierdź dotarcie na miejsce</button>`;
     } else if (m.status === 'na_miejscu') {
-      primaryBtn = `<button type="button" class="btn btn-primary btn-lg btn-block" id="btn-step-next" data-next="zakonczone">${icon('check-circle', 14)} Zakończ zadanie (+${m.estimatedHours} h)</button>`;
+      primaryBtn = `<button type="button" class="btn btn-primary btn-lg btn-block" id="btn-step-next" data-next="do_potwierdzenia">${icon('check-circle', 14)} Zgłoś wykonanie pracy (do potwierdzenia)</button>`;
     }
 
     return `
@@ -349,11 +347,14 @@ window.WoloViewsVolunteer = (function () {
 
         <div style="display:flex;flex-direction:column;gap:8px;">
           ${primaryBtn}
-          ${
-            m.status === 'przyjete' || m.status === 'w_drodze'
-              ? `<button type="button" class="btn btn-danger btn-sm btn-block" id="btn-release-mission">Zrezygnuj i zwolnij zlecenie</button>`
-              : ''
-          }
+          <div style="display:flex;gap:8px;flex-wrap:wrap;">
+            ${
+              m.status === 'przyjete' || m.status === 'w_drodze'
+                ? `<button type="button" class="btn btn-danger btn-sm" style="flex:1;" id="btn-release-mission">Zrezygnuj ze zlecenia</button>`
+                : ''
+            }
+            <button type="button" class="btn btn-outline btn-sm" style="flex:1;" id="btn-vol-report-problem">${icon('alert-triangle', 13)} Zgłoś problem</button>
+          </div>
         </div>
       </div>
     `;
@@ -369,14 +370,11 @@ window.WoloViewsVolunteer = (function () {
         try {
           const { request } = await WoloAPI.updateRequestStatus(m.id, nextStatus);
           if (nextStatus === 'w_drodze') {
-            toast('Status: w drodze. Instytucja widzi Twoją trasę na mapie.', 'info');
+            toast('Status: w drodze.', 'info');
           } else if (nextStatus === 'na_miejscu') {
             toast('Potwierdzono obecność na miejscu.', 'success');
-          } else if (nextStatus === 'zakonczone') {
-            toast(`Zlecenie zakończone. Dopisano ${m.estimatedHours} h do rejestru.`, 'success');
-            await actions.refreshAll();
-            openRatingModal(request, m.institution?.name || 'Instytucja', () => actions.refreshAll());
-            return;
+          } else if (nextStatus === 'do_potwierdzenia') {
+            toast('Zgłoszono wykonanie pracy! Czekamy na potwierdzenie przez zgłaszającego.', 'success');
           }
           await actions.refreshAll();
         } catch (err) {
@@ -399,39 +397,14 @@ window.WoloViewsVolunteer = (function () {
         }
       });
     }
+    const probBtn = document.getElementById('btn-vol-report-problem');
+    if (probBtn) {
+      probBtn.addEventListener('click', () => {
+        openReportProblemModal({ requestId: m.id, requestTitle: m.title });
+      });
+    }
   }
-
-  function startRouteSimulation(mission, mapInstance) {
-    stopRouteSimulation();
-    let curr = { ...(mission.volunteerLocation || mission.location) };
-    const dest = mission.location;
-
-    routeSimTimer = setInterval(async () => {
-      const dLat = dest.lat - curr.lat;
-      const dLng = dest.lng - curr.lng;
-      if (Math.hypot(dLat, dLng) < 0.0018) {
-        stopRouteSimulation();
-        return;
-      }
-      curr = {
-        lat: +(curr.lat + dLat * 0.28).toFixed(5),
-        lng: +(curr.lng + dLng * 0.28).toFixed(5),
-      };
-      try {
-        const { request } = await WoloAPI.updateRequestLocation(mission.id, curr);
-        mapInstance.update({
-          volunteerLocation: curr,
-          route: {
-            from: curr,
-            to: dest,
-            label: `${request.distanceKm ?? '0.5'} KM · ${request.estimatedEta} MIN`,
-          },
-        });
-      } catch {
-        stopRouteSimulation();
-      }
-    }, 3500);
-  }
+  function startRouteSimulation() {}
 
   function renderHistory(root, user, historyRequests, actions) {
     const completed = historyRequests.filter((r) => r.status === 'zakonczone');
@@ -502,7 +475,14 @@ window.WoloViewsVolunteer = (function () {
                               </td>
                               <td>${esc(r.institution?.name || '—')}</td>
                               <td class="mono-text">${r.estimatedHours} H</td>
-                              <td><span class="badge ${st.cls}">${st.label}</span></td>
+                              <td>
+                                <span class="badge ${st.cls}">${st.label}</span>
+                                ${
+                                  r.confirmation && r.confirmation.note
+                                    ? `<div style="font-size:11.5px;color:var(--ink-muted);margin-top:4px;">Uwaga: ${esc(r.confirmation.note)}</div>`
+                                    : ''
+                                }
+                              </td>
                               <td>
                                 ${
                                   r.ratingByInstitution
@@ -593,8 +573,11 @@ window.WoloViewsVolunteer = (function () {
             <button type="submit" class="btn btn-primary">Zapisz zmiany</button>
           </form>
         </div>
+        <div id="vol-settings-extras"></div>
       </div>
     `;
+
+    mountAccountSettingsExtras(document.getElementById('vol-settings-extras'), user, actions);
 
     root.querySelectorAll('[data-prof-skill]').forEach((chip) => {
       chip.addEventListener('click', () => {

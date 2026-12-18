@@ -22,7 +22,7 @@
   function defaultTabFor(user) {
     if (!user) return null;
     if (user.role === 'admin') return 'overview';
-    if (user.role === 'institution') return 'active';
+    if (user.role === 'institution' || user.role === 'resident') return 'active';
     return 'radar';
   }
 
@@ -75,23 +75,34 @@
       tabs = [
         { id: 'radar', iconName: 'compass', label: 'Mapa i zlecenia', badge: openCount || null },
         { id: 'history', iconName: 'award', label: 'Godziny i zaświadczenie' },
-        { id: 'profile', iconName: 'user', label: 'Profil' },
+        { id: 'profile', iconName: 'settings', label: 'Ustawienia' },
       ];
     } else if (u.role === 'institution') {
-      const activeCount = state.requests.filter((r) => ['oczekujace', 'przyjete', 'w_drodze', 'na_miejscu'].includes(r.status)).length;
+      const activeCount = state.requests.filter((r) => ['oczekujace', 'przyjete', 'w_drodze', 'na_miejscu', 'do_potwierdzenia', 'sporne'].includes(r.status)).length;
       tabs = [
         { id: 'active', iconName: 'radio', label: 'Aktywne zgłoszenia', badge: activeCount || null },
         { id: 'create', iconName: 'plus', label: 'Nowe zgłoszenie' },
         { id: 'history', iconName: 'file-text', label: 'Archiwum' },
-        { id: 'profile', iconName: 'building', label: 'Dane placówki' },
+        { id: 'profile', iconName: 'settings', label: 'Ustawienia' },
+      ];
+    } else if (u.role === 'resident') {
+      const activeCount = state.requests.filter((r) => ['oczekujace', 'przyjete', 'w_drodze', 'na_miejscu', 'do_potwierdzenia', 'sporne'].includes(r.status)).length;
+      tabs = [
+        { id: 'active', iconName: 'radio', label: 'Moje prośby', badge: activeCount || null },
+        { id: 'create', iconName: 'plus', label: 'Poproś o pomoc' },
+        { id: 'history', iconName: 'file-text', label: 'Historia' },
+        { id: 'profile', iconName: 'settings', label: 'Ustawienia' },
       ];
     } else if (u.role === 'admin') {
       const pending = state.adminData?.kpis?.pendingInstitutionsCount || 0;
+      const openProbs = state.adminData?.kpis?.openProblemsCount || 0;
       tabs = [
         { id: 'overview', iconName: 'activity', label: 'Przegląd', badge: pending || null },
+        { id: 'problems', iconName: 'alert-triangle', label: 'Problemy', badge: openProbs || null },
         { id: 'users', iconName: 'users', label: 'Podmioty i konta' },
         { id: 'missions', iconName: 'layers', label: 'Rejestr zleceń' },
         { id: 'logs', iconName: 'terminal', label: 'Dziennik' },
+        { id: 'settings', iconName: 'settings', label: 'Ustawienia' },
       ];
     }
 
@@ -163,6 +174,9 @@
     } else if (state.user.role === 'institution') {
       window.WoloViewsVolunteer.stopRouteSimulation();
       window.WoloViewsInstitution.render(root, state, actions);
+    } else if (state.user.role === 'resident') {
+      window.WoloViewsVolunteer.stopRouteSimulation();
+      window.WoloViewsResident.render(root, state, actions);
     } else if (state.user.role === 'admin') {
       window.WoloViewsVolunteer.stopRouteSimulation();
       window.WoloViewsAdmin.render(root, state, actions);
@@ -200,7 +214,14 @@
         state.activeTab = defaultTabFor(user);
         state.selectedRequestId = null;
         state.selectedInstRequestId = null;
-        const label = role === 'admin' ? 'Administrator' : role === 'institution' ? 'Instytucja (Biblioteka)' : 'Wolontariusz';
+        const label =
+          role === 'admin'
+            ? 'Administrator'
+            : role === 'institution'
+            ? 'Instytucja (Biblioteka)'
+            : role === 'resident'
+            ? 'Potrzebujący pomocy (Mieszkaniec)'
+            : 'Wolontariusz';
         toast(`Przełączono konto: ${label}`, 'success');
         await refreshAll();
       } catch (err) {
@@ -214,6 +235,14 @@
     },
     async onUserUpdated(user) {
       state.user = user;
+      await refreshAll();
+    },
+    async onAccountDeleted() {
+      window.WoloViewsVolunteer.stopRouteSimulation();
+      state.user = null;
+      state.requests = [];
+      state.adminData = null;
+      state.activeTab = null;
       await refreshAll();
     },
     setTab(tabId) {

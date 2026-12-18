@@ -42,13 +42,38 @@ window.WoloUI = (function () {
     return `${diffD} DNI TEMU`;
   }
 
+  const LARGE_TEXT_KEY = 'wolontarjuz-duzy-tekst';
+
+  function isLargeText() {
+    try {
+      return localStorage.getItem(LARGE_TEXT_KEY) === '1';
+    } catch {
+      return false;
+    }
+  }
+
+  function setLargeText(enabled) {
+    try {
+      localStorage.setItem(LARGE_TEXT_KEY, enabled ? '1' : '0');
+    } catch {}
+    document.documentElement.classList.toggle('duzy-tekst', Boolean(enabled));
+  }
+
+  function applyLargeText() {
+    document.documentElement.classList.toggle('duzy-tekst', isLargeText());
+  }
+
+  applyLargeText();
+
   function statusMeta(status) {
     const map = {
       oczekujace: { label: 'Oczekuje', cls: 'badge-blue', iconName: 'radio' },
       przyjete: { label: 'Przypisano', cls: 'badge-slate', iconName: 'check' },
       w_drodze: { label: 'W drodze', cls: 'badge-amber', iconName: 'navigation' },
       na_miejscu: { label: 'Na miejscu', cls: 'badge-emerald', iconName: 'activity' },
+      do_potwierdzenia: { label: 'Czeka na potwierdzenie', cls: 'badge-amber', iconName: 'clock' },
       zakonczone: { label: 'Zakończone', cls: 'badge-slate', iconName: 'check-circle' },
+      sporne: { label: 'Zgłoszono problem', cls: 'badge-red', iconName: 'alert-triangle' },
       anulowane: { label: 'Anulowane', cls: 'badge-red', iconName: 'x' },
     };
     return map[status] || { label: status, cls: 'badge-slate', iconName: 'info' };
@@ -66,6 +91,7 @@ window.WoloUI = (function () {
   function roleLabel(role) {
     if (role === 'admin') return 'Admin';
     if (role === 'institution') return 'Instytucja';
+    if (role === 'resident') return 'Mieszkaniec';
     return 'Wolontariusz';
   }
 
@@ -196,14 +222,14 @@ window.WoloUI = (function () {
                </div>`
           )
           .join('')
-      : '<div style="font-size:12.5px;color:var(--ink-muted);">Potwierdzenie udziału w działaniach wolontariackich WoloGo.</div>';
+      : '<div style="font-size:12.5px;color:var(--ink-muted);">Potwierdzenie udziału w działaniach wolontariackich WolontarJuż.</div>';
 
     openModal(
       'Zaświadczenie o wolontariacie',
       `
         <div class="certificate-paper" id="printable-cert">
           <div style="display:flex;justify-content:space-between;align-items:center;border-bottom:1px solid var(--border);padding-bottom:12px;margin-bottom:18px;">
-            <span class="mono-text" style="font-weight:600;">WOLOGO / WARSZAWA</span>
+            <span class="mono-text" style="font-weight:600;">WOLONTARJUŻ / WARSZAWA</span>
             <span class="mono-text" style="color:var(--ink-muted);">DATA: ${today}</span>
           </div>
           <h2 style="font-size:19px;margin-bottom:8px;">Zaświadczenie o realizacji wolontariatu</h2>
@@ -312,6 +338,313 @@ window.WoloUI = (function () {
     return { reload: load };
   }
 
+  function openReportProblemModal(opts = {}) {
+    const requestId = opts.requestId || null;
+    const requestTitle = opts.requestTitle || null;
+    const topics = ['Problem z aplikacją', 'Problem z wolontariuszem / użytkownikiem', 'Inne'];
+
+    openModal(
+      requestId ? 'Zgłoś problem ze zleceniem' : 'Zgłoś problem do administratora',
+      `
+        ${
+          requestTitle
+            ? `<p style="margin:0 0 12px;font-size:13px;color:var(--ink-muted);">Dotyczy zlecenia: <strong style="color:var(--ink);">${esc(requestTitle)}</strong></p>`
+            : `
+              <div class="form-group">
+                <label class="form-label">Temat zgłoszenia</label>
+                <select id="prob-topic" class="select">
+                  ${topics.map((t) => `<option value="${esc(t)}">${esc(t)}</option>`).join('')}
+                </select>
+              </div>
+            `
+        }
+        <div class="form-group">
+          <label class="form-label">${requestId ? 'Opisz problem (np. brak kontaktu z wolontariuszem, zmiana sytuacji)' : 'Treść wiadomości do administratora'}</label>
+          <textarea id="prob-desc" class="textarea" rows="4" placeholder="Opisz krótko sytuację..." required></textarea>
+        </div>
+        <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:14px;">
+          <button type="button" class="btn btn-outline" id="prob-cancel-btn">Anuluj</button>
+          <button type="button" class="btn btn-primary" id="prob-send-btn">${icon('send', 13)} Wyślij zgłoszenie</button>
+        </div>
+      `,
+      (close) => {
+        document.getElementById('prob-cancel-btn').addEventListener('click', close);
+        document.getElementById('prob-send-btn').addEventListener('click', async () => {
+          const desc = document.getElementById('prob-desc').value.trim();
+          const topicEl = document.getElementById('prob-topic');
+          const subject = requestId ? 'Nagły problem ze zleceniem' : (topicEl ? topicEl.value : 'Problem z aplikacją');
+          if (desc.length < 3) {
+            toast('Opisz krótko problem (min. 3 znaki).', 'error');
+            return;
+          }
+          try {
+            await WoloAPI.reportProblem({ subject, description: desc, requestId });
+            toast('Zgłoszenie zostało wysłane do administratora.', 'success');
+            close();
+          } catch (err) {
+            toast(err.message, 'error');
+          }
+        });
+      }
+    );
+  }
+
+  function mountConfirmationBox(container, reqObj, onConfirmed) {
+    if (!container || !reqObj || reqObj.status !== 'do_potwierdzenia') return;
+    let mode = null; // null | 'nie' | 'uwagi'
+
+    function draw() {
+      const volName = reqObj.volunteer ? reqObj.volunteer.name : 'Wolontariusz';
+      container.innerHTML = `
+        <div class="confirm-completion-card">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:8px;">
+            <span class="badge badge-emerald">${icon('check-circle', 12)} Zgłoszono wykonanie pracy</span>
+            <button type="button" class="btn btn-ghost btn-sm" id="conf-report-prob-btn">
+              ${icon('alert-triangle', 13)} Zgłoś problem
+            </button>
+          </div>
+          <h3 style="font-size:18px;margin-bottom:6px;">Czy zlecenie zostało wykonane pomyślnie?</h3>
+          <p style="margin:0;font-size:13.5px;color:var(--ink-secondary);">
+            <strong>${esc(volName)}</strong> oznaczył(a) zadanie <em>„${esc(reqObj.title)}”</em> jako wykonane. Wybierz jedną z odpowiedzi:
+          </p>
+
+          ${
+            mode === null
+              ? `
+                <div class="confirm-choices-grid">
+                  <button type="button" class="btn btn-primary btn-lg" id="conf-yes-btn">
+                    ${icon('check', 15)} Tak
+                  </button>
+                  <button type="button" class="btn btn-outline btn-lg" id="conf-notes-btn">
+                    Tak, ale mam uwagi
+                  </button>
+                  <button type="button" class="btn btn-danger btn-lg" id="conf-no-btn">
+                    ${icon('x', 15)} Nie
+                  </button>
+                </div>
+              `
+              : `
+                <div style="margin-top:14px;">
+                  <label class="form-label" style="color:var(--ink);font-weight:600;">
+                    ${
+                      mode === 'nie'
+                        ? 'Wyjaśnij, dlaczego zadanie nie zostało wykonane:'
+                        : 'Napisz, jakie masz uwagi do realizacji:'
+                    }
+                  </label>
+                  <textarea id="conf-note-input" class="textarea" rows="3" placeholder="${
+                    mode === 'nie' ? 'Opisz powód, aby administrator mógł wyjaśnić sytuację...' : 'Wpisz swoje uwagi...'
+                  }"></textarea>
+                  <div style="display:flex;gap:8px;margin-top:10px;flex-wrap:wrap;">
+                    <button type="button" class="btn ${mode === 'nie' ? 'btn-danger' : 'btn-primary'}" id="conf-submit-note-btn">
+                      ${mode === 'nie' ? 'Wyślij do administratora' : 'Wyślij uwagi i potwierdź'}
+                    </button>
+                    <button type="button" class="btn btn-ghost" id="conf-back-btn">Wróć</button>
+                  </div>
+                </div>
+              `
+          }
+        </div>
+      `;
+
+      document.getElementById('conf-report-prob-btn').addEventListener('click', () => {
+        openReportProblemModal({ requestId: reqObj.id, requestTitle: reqObj.title });
+      });
+
+      if (mode === null) {
+        document.getElementById('conf-yes-btn').addEventListener('click', async () => {
+          try {
+            const { request } = await WoloAPI.confirmRequest(reqObj.id, 'tak', '');
+            toast('Dziękujemy! Zlecenie zostało potwierdzone jako zrealizowane.', 'success');
+            if (onConfirmed) onConfirmed(request, 'tak');
+          } catch (err) {
+            toast(err.message, 'error');
+          }
+        });
+        document.getElementById('conf-notes-btn').addEventListener('click', () => {
+          mode = 'uwagi';
+          draw();
+        });
+        document.getElementById('conf-no-btn').addEventListener('click', () => {
+          mode = 'nie';
+          draw();
+        });
+      } else {
+        document.getElementById('conf-back-btn').addEventListener('click', () => {
+          mode = null;
+          draw();
+        });
+        document.getElementById('conf-submit-note-btn').addEventListener('click', async () => {
+          const note = document.getElementById('conf-note-input').value.trim();
+          if (note.length < 3) {
+            toast('Wpisz treść wyjaśnienia lub uwagi (min. 3 znaki).', 'error');
+            return;
+          }
+          try {
+            const { request } = await WoloAPI.confirmRequest(reqObj.id, mode, note);
+            toast(
+              mode === 'uwagi'
+                ? 'Potwierdzono zlecenie i zapisano Twoje uwagi.'
+                : 'Przekazano zgłoszenie niewykonania do administratora.',
+              mode === 'uwagi' ? 'success' : 'info'
+            );
+            if (onConfirmed) onConfirmed(request, mode);
+          } catch (err) {
+            toast(err.message, 'error');
+          }
+        });
+      }
+    }
+
+    draw();
+  }
+
+  function mountAccountSettingsExtras(container, user, actions) {
+    if (!container) return;
+    const largeNow = isLargeText();
+    container.innerHTML = `
+      <div style="display:flex;flex-direction:column;gap:16px;margin-top:18px;">
+        <!-- Tryb większego tekstu -->
+        <div class="panel panel-padded" style="display:flex;align-items:center;justify-content:space-between;gap:14px;">
+          <div>
+            <div style="display:flex;align-items:center;gap:8px;font-weight:600;font-size:15px;">
+              ${icon('type', 16)} Większy tekst
+            </div>
+            <div style="font-size:13px;color:var(--ink-muted);margin-top:2px;">
+              Powiększa czcionki i przyciski w całej aplikacji dla wygodniejszego czytania.
+            </div>
+          </div>
+          <button type="button" id="toggle-large-text-btn" class="switch ${largeNow ? 'on' : ''}" aria-label="Przełącz tryb większego tekstu"></button>
+        </div>
+
+        <!-- Zmiana hasła -->
+        <div class="panel panel-padded">
+          <div style="display:flex;align-items:center;gap:8px;font-weight:600;font-size:15px;margin-bottom:12px;">
+            ${icon('lock', 16)} Zmień hasło
+          </div>
+          <form id="settings-pw-form">
+            <div class="form-grid">
+              <div class="form-group">
+                <label class="form-label">Nowe hasło (min. 6 znaków)</label>
+                <input type="password" name="pw1" class="input" minlength="6" placeholder="••••••••" required />
+              </div>
+              <div class="form-group">
+                <label class="form-label">Powtórz nowe hasło</label>
+                <input type="password" name="pw2" class="input" minlength="6" placeholder="••••••••" required />
+              </div>
+            </div>
+            <button type="submit" class="btn btn-outline">Zmień hasło</button>
+          </form>
+        </div>
+
+        <!-- Zgłoś problem do administratora -->
+        <div class="panel panel-padded" style="display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap;">
+          <div>
+            <div style="display:flex;align-items:center;gap:8px;font-weight:600;font-size:15px;">
+              ${icon('alert-triangle', 16)} Pomoc i zgłaszanie problemów
+            </div>
+            <div style="font-size:13px;color:var(--ink-muted);margin-top:2px;">
+              Masz problem z działaniem aplikacji lub przebiegiem współpracy? Napisz bezpośrednio do administratora.
+            </div>
+          </div>
+          <button type="button" class="btn btn-outline" id="settings-report-prob-btn">
+            Zgłoś problem do administratora
+          </button>
+        </div>
+
+        ${
+          user.role !== 'admin'
+            ? `
+              <!-- Trwałe usunięcie konta -->
+              <div class="panel panel-padded" style="border-color:var(--accent-red-border);display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap;">
+                <div>
+                  <div style="display:flex;align-items:center;gap:8px;font-weight:600;font-size:15px;color:var(--accent-red);">
+                    ${icon('trash', 16)} Usuń trwale konto
+                  </div>
+                  <div style="font-size:13px;color:var(--ink-muted);margin-top:2px;">
+                    Nieodwracalnie usuwa Twoje konto i zamyka aktywną sesję w systemie WolontarJuż.
+                  </div>
+                </div>
+                <button type="button" class="btn btn-danger" id="settings-delete-acc-btn">
+                  ${icon('trash', 14)} Usuń trwale konto
+                </button>
+              </div>
+            `
+            : ''
+        }
+      </div>
+    `;
+
+    const largeBtn = document.getElementById('toggle-large-text-btn');
+    largeBtn.addEventListener('click', () => {
+      const next = !isLargeText();
+      setLargeText(next);
+      largeBtn.classList.toggle('on', next);
+      toast(next ? 'Włączono tryb większego tekstu.' : 'Wyłączono tryb większego tekstu.', 'info');
+    });
+
+    document.getElementById('settings-pw-form').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const fd = new FormData(e.target);
+      const pw1 = String(fd.get('pw1') || '');
+      const pw2 = String(fd.get('pw2') || '');
+      if (pw1.length < 6) {
+        toast('Hasło musi mieć co najmniej 6 znaków.', 'error');
+        return;
+      }
+      if (pw1 !== pw2) {
+        toast('Podane hasła nie są takie same.', 'error');
+        return;
+      }
+      try {
+        await WoloAPI.changePassword(pw1);
+        e.target.reset();
+        toast('Hasło zostało zmienione.', 'success');
+      } catch (err) {
+        toast(err.message, 'error');
+      }
+    });
+
+    document.getElementById('settings-report-prob-btn').addEventListener('click', () => {
+      openReportProblemModal();
+    });
+
+    const delBtn = document.getElementById('settings-delete-acc-btn');
+    if (delBtn) {
+      delBtn.addEventListener('click', () => {
+        openModal(
+          'Czy na pewno chcesz trwale usunąć konto?',
+          `
+            <p style="margin:0 0 16px;font-size:14px;color:var(--ink-secondary);line-height:1.55;">
+              Tej operacji nie można cofnąć. Twoje konto <strong>${esc(user.name)}</strong> zostanie trwale usunięte z bazy danych.
+            </p>
+            <div style="display:flex;justify-content:flex-end;gap:8px;">
+              <button type="button" class="btn btn-outline" id="cancel-del-acc-btn">Anuluj</button>
+              <button type="button" class="btn btn-danger" id="confirm-del-acc-btn">${icon('trash', 14)} Tak, usuń konto</button>
+            </div>
+          `,
+          (close) => {
+            document.getElementById('cancel-del-acc-btn').addEventListener('click', close);
+            document.getElementById('confirm-del-acc-btn').addEventListener('click', async () => {
+              try {
+                await WoloAPI.deleteOwnAccount();
+                close();
+                toast('Twoje konto zostało trwale usunięte.', 'info');
+                if (actions && actions.onAccountDeleted) {
+                  await actions.onAccountDeleted();
+                } else {
+                  window.location.reload();
+                }
+              } catch (err) {
+                toast(err.message, 'error');
+              }
+            });
+          }
+        );
+      });
+    }
+  }
+
   return {
     esc,
     initials,
@@ -326,5 +659,10 @@ window.WoloUI = (function () {
     openRatingModal,
     openCertificateModal,
     mountChat,
+    isLargeText,
+    setLargeText,
+    openReportProblemModal,
+    mountConfirmationBox,
+    mountAccountSettingsExtras,
   };
 })();

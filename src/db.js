@@ -136,6 +136,27 @@ function createSeedData() {
       createdAt: new Date(now - 30 * day).toISOString(),
     },
     {
+      id: 'usr_res_1',
+      role: 'resident',
+      name: 'Zofia Kowalczyk',
+      email: 'zofia@mieszkaniec.pl',
+      passwordHash: hashPassword('pomoc123'),
+      phone: '+48 501 222 333',
+      address: 'ul. Mokotowska 48 m. 12, Warszawa',
+      district: 'Śródmieście',
+      location: { lat: 52.2248, lng: 21.0185 },
+      bio: 'Mieszkanka Śródmieścia, czasem potrzebuję wsparcia przy większych zakupach lub sprawach urzędowych.',
+      rating: 5.0,
+      ratingsCount: 3,
+      verified: true,
+      otpVerified: true,
+      verificationChannel: 'phone',
+      verificationStatus: 'approved',
+      blocked: false,
+      avatarColor: '#059669',
+      createdAt: new Date(now - 25 * day).toISOString(),
+    },
+    {
       id: 'usr_inst_1',
       role: 'institution',
       name: 'Biblioteka Publiczna im. A. Mickiewicza',
@@ -526,11 +547,29 @@ function createSeedData() {
     },
   ];
 
+  const problems = [
+    {
+      id: 'prb_1',
+      type: 'ogolne',
+      subject: 'Pytanie o zaświadczenie szkolne',
+      description: 'Czy zaświadczenie PDF z systemu jest honorowane w szkołach ponadpodstawowych w Warszawie?',
+      requestId: null,
+      authorId: 'usr_vol_2',
+      authorName: 'Katarzyna Wiśniewska',
+      authorRole: 'volunteer',
+      status: 'otwarty',
+      createdAt: new Date(now - 3 * hr).toISOString(),
+      resolvedAt: null,
+    },
+  ];
+
   return {
     users,
     requests,
     messages,
+    problems,
     sessions: {},
+    otpCodes: [],
     auditLogs,
   };
 }

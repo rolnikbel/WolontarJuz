@@ -1,5 +1,5 @@
 window.WoloViewsInstitution = (function () {
-  const { esc, initials, statusMeta, urgencyMeta, timeAgo, formatDateTime, renderStars, toast, openRatingModal, mountChat } = window.WoloUI;
+  const { esc, initials, statusMeta, urgencyMeta, timeAgo, formatDateTime, renderStars, toast, openRatingModal, mountChat, openReportProblemModal, mountConfirmationBox, mountAccountSettingsExtras } = window.WoloUI;
   const { icon } = window.WoloIcons;
 
   function render(root, state, actions) {
@@ -10,7 +10,7 @@ window.WoloViewsInstitution = (function () {
     const districts = state.meta?.districts || [];
     const institutionTypes = state.meta?.institutionTypes || [];
 
-    const activeReqs = requests.filter((r) => ['oczekujace', 'przyjete', 'w_drodze', 'na_miejscu'].includes(r.status));
+    const activeReqs = requests.filter((r) => ['oczekujace', 'przyjete', 'w_drodze', 'na_miejscu', 'do_potwierdzenia', 'sporne'].includes(r.status));
     const historyReqs = requests.filter((r) => ['zakonczone', 'anulowane'].includes(r.status));
 
     if (tab === 'create') {
@@ -23,7 +23,8 @@ window.WoloViewsInstitution = (function () {
       return renderProfile(root, user, districts, institutionTypes, actions);
     }
 
-    let selectedId = state.selectedInstRequestId || activeReqs[0]?.id || null;
+    const pendingConfirm = activeReqs.find((r) => r.status === 'do_potwierdzenia');
+    let selectedId = state.selectedInstRequestId || pendingConfirm?.id || activeReqs[0]?.id || null;
     const selected = activeReqs.find((r) => r.id === selectedId) || activeReqs[0] || null;
     if (selected) selectedId = selected.id;
 
@@ -121,8 +122,9 @@ window.WoloViewsInstitution = (function () {
           </div>
         </div>
 
-        <!-- PRAWA KOLUMNA: MAPA NA ŻYWO + SZCZEGÓŁY + CZAT -->
+        <!-- PRAWA KOLUMNA: POTWIERDZENIE / MAPA NA ŻYWO + SZCZEGÓŁY + CZAT -->
         <div class="dispatch-main">
+          <div id="inst-confirm-box"></div>
           <div id="inst-live-map"></div>
           ${selected ? renderSelectedDetails(selected) : ''}
           ${selected && selected.volunteer ? `<div id="inst-active-chat"></div>` : ''}
@@ -142,6 +144,22 @@ window.WoloViewsInstitution = (function () {
     });
 
     if (selected) {
+      if (selected.status === 'do_potwierdzenia') {
+        mountConfirmationBox(document.getElementById('inst-confirm-box'), selected, async (updatedReq, decision) => {
+          await actions.refreshAll();
+          if ((decision === 'tak' || decision === 'uwagi') && selected.volunteer) {
+            openRatingModal(updatedReq, selected.volunteer.name, () => actions.refreshAll());
+          }
+        });
+      }
+
+      const probBtn = document.getElementById('inst-report-prob-btn');
+      if (probBtn) {
+        probBtn.addEventListener('click', () => {
+          openReportProblemModal({ requestId: selected.id, requestTitle: selected.title });
+        });
+      }
+
       const completeBtn = document.getElementById('inst-complete-btn');
       if (completeBtn) {
         completeBtn.addEventListener('click', async () => {
@@ -195,26 +213,11 @@ window.WoloViewsInstitution = (function () {
           },
         ];
 
-    const volLoc = selected?.volunteer?.location || null;
-    const route =
-      selected && volLoc && ['przyjete', 'w_drodze'].includes(selected.status)
-        ? {
-            from: volLoc,
-            to: selected.location,
-            label: `${selected.distanceKm ?? '1.2'} KM · ETA ${selected.estimatedEta} MIN`,
-          }
-        : null;
-
     WoloMap.create(mapEl, {
       compact: true,
       markers,
       selectedId: selected?.id,
-      volunteerLocation: volLoc,
-      volunteerLabel: selected?.volunteer?.name?.split(' ')[0] || 'WOLONTARIUSZ',
-      route,
-      hint: selected?.volunteer
-        ? `TRASA WOLONTARIUSZA · ${selected.volunteer.name.toUpperCase()}`
-        : 'LOKALIZACJA PLACÓWKI I ZGŁOSZEŃ',
+      hint: 'LOKALIZACJA PLACÓWKI I ZGŁOSZEŃ',
       onSelectMarker: (id) => {
         if (activeReqs.some((r) => r.id === id)) {
           state.selectedInstRequestId = id;
@@ -237,12 +240,17 @@ window.WoloViewsInstitution = (function () {
             <h3 style="font-size:16px;">${esc(r.title)}</h3>
           </div>
           <div style="display:flex;gap:8px;flex-wrap:wrap;">
+            <button type="button" class="btn btn-outline btn-sm" id="inst-report-prob-btn">${icon('alert-triangle', 13)} Zgłoś problem</button>
             ${
               r.status === 'na_miejscu' || r.status === 'w_drodze'
                 ? `<button type="button" class="btn btn-emerald btn-sm" id="inst-complete-btn">${icon('check', 13)} Potwierdź wykonanie</button>`
                 : ''
             }
-            <button type="button" class="btn btn-danger btn-sm" id="inst-cancel-btn">Anuluj</button>
+            ${
+              r.status !== 'sporne'
+                ? `<button type="button" class="btn btn-danger btn-sm" id="inst-cancel-btn">Anuluj</button>`
+                : ''
+            }
           </div>
         </div>
         <p style="margin:0 0 14px;font-size:13px;color:var(--ink-secondary);line-height:1.55;">${esc(r.description)}</p>
@@ -459,7 +467,14 @@ window.WoloViewsInstitution = (function () {
                               </td>
                               <td>${r.volunteer ? esc(r.volunteer.name) : '—'}</td>
                               <td class="mono-text">${r.estimatedHours} H</td>
-                              <td><span class="badge ${st.cls}">${st.label}</span></td>
+                              <td>
+                                <span class="badge ${st.cls}">${st.label}</span>
+                                ${
+                                  r.confirmation && r.confirmation.note
+                                    ? `<div style="font-size:11.5px;color:var(--ink-muted);margin-top:4px;">Uwaga: ${esc(r.confirmation.note)}</div>`
+                                    : ''
+                                }
+                              </td>
                               <td>
                                 ${
                                   r.ratingByInstitution
@@ -562,8 +577,11 @@ window.WoloViewsInstitution = (function () {
             <button type="submit" class="btn btn-primary">Zapisz dane placówki</button>
           </form>
         </div>
+        <div id="inst-settings-extras"></div>
       </div>
     `;
+
+    mountAccountSettingsExtras(document.getElementById('inst-settings-extras'), user, actions);
 
     document.getElementById('inst-profile-form').addEventListener('submit', async (e) => {
       e.preventDefault();

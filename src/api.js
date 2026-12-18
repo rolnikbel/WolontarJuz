@@ -1,4 +1,5 @@
 const { db, CATEGORIES, INSTITUTION_TYPES, DISTRICTS } = require('./db');
+const { OTP_TTL_MS, generateOtpCode, sendOtp } = require('./otp');
 const {
   SESSION_COOKIE,
   hashPassword,
@@ -44,8 +45,18 @@ function enrichRequest(reqObj, viewer = null) {
     distanceKm = haversineKm(reqObj.volunteerLocation || vol.location, reqObj.location);
   }
 
+  const hidePrivateDetails =
+    inst &&
+    inst.role === 'resident' &&
+    viewer &&
+    viewer.role === 'volunteer' &&
+    reqObj.volunteerId !== viewer.id;
+
   return {
     ...reqObj,
+    address: hidePrivateDetails
+      ? `Dzielnica ${reqObj.district} (dokładny adres po przyjęciu)`
+      : reqObj.address,
     categoryMeta: cat,
     distanceKm,
     estimatedEta: reqObj.etaMinutes ?? estimateEtaMinutes(distanceKm),
@@ -53,11 +64,13 @@ function enrichRequest(reqObj, viewer = null) {
     institution: inst
       ? {
           id: inst.id,
+          role: inst.role,
+          isResident: inst.role === 'resident',
           name: inst.name,
-          institutionType: inst.institutionType,
-          contactPerson: inst.contactPerson,
-          phone: inst.phone,
-          address: inst.address,
+          institutionType: inst.role === 'resident' ? 'Osoba prywatna' : inst.institutionType,
+          contactPerson: inst.contactPerson || inst.name,
+          phone: hidePrivateDetails ? 'Widoczny po przyjęciu zlecenia' : inst.phone,
+          address: hidePrivateDetails ? `Dzielnica ${reqObj.district}` : inst.address,
           district: inst.district,
           rating: inst.rating,
           ratingsCount: inst.ratingsCount,
@@ -144,7 +157,7 @@ function recalculateUserRating(userId) {
     if (user.role === 'volunteer' && r.volunteerId === userId && r.ratingByInstitution) {
       scores.push(r.ratingByInstitution.stars);
     }
-    if (user.role === 'institution' && r.institutionId === userId && r.ratingByVolunteer) {
+    if ((user.role === 'institution' || user.role === 'resident') && r.institutionId === userId && r.ratingByVolunteer) {
       scores.push(r.ratingByVolunteer.stars);
     }
   }
@@ -153,6 +166,49 @@ function recalculateUserRating(userId) {
     user.rating = Math.round(avg * 100) / 100;
     user.ratingsCount = Math.max(user.ratingsCount || 0, scores.length);
   }
+}
+
+function awardVolunteerHours(targetReq, nowIso) {
+  targetReq.status = 'zakonczone';
+  targetReq.completedAt = nowIso;
+  targetReq.startedAt = targetReq.startedAt || nowIso;
+  targetReq.etaMinutes = 0;
+  targetReq.updatedAt = nowIso;
+  const vol = db.data.users.find((u) => u.id === targetReq.volunteerId);
+  if (vol) {
+    vol.completedMissions = (vol.completedMissions || 0) + 1;
+    vol.totalHours = Math.round(((vol.totalHours || 0) + (targetReq.estimatedHours || 1)) * 10) / 10;
+    vol.points = (vol.points || 0) + Math.round((targetReq.estimatedHours || 1) * 50);
+    vol.badges = vol.badges || [];
+    if (targetReq.category === 'biblioteka' && !vol.badges.includes('Przyjaciel Bibliotek')) {
+      vol.badges.push('Przyjaciel Bibliotek');
+    }
+    if (vol.completedMissions >= 1 && !vol.badges.includes('Pierwsza Misja')) {
+      vol.badges.push('Pierwsza Misja');
+    }
+    if (vol.totalHours >= 45 && !vol.badges.includes('Złote Serce 45h+')) {
+      vol.badges.push('Złote Serce 45h+');
+    }
+  }
+}
+
+async function issueOtpForUser(user, targetEmail, purpose) {
+  db.data.otpCodes = (db.data.otpCodes || []).filter(
+    (o) => !(o.userId === user.id && o.purpose === purpose)
+  );
+  const code = generateOtpCode();
+  db.data.otpCodes.push({
+    id: db.newId('otp'),
+    userId: user.id,
+    channel: 'email',
+    target: targetEmail,
+    purpose,
+    code,
+    expiresAt: Date.now() + OTP_TTL_MS,
+    attempts: 0,
+  });
+  db.save();
+  return sendOtp(targetEmail, code);
 }
 
 async function handleApi(req, res, urlObj, broadcast) {
@@ -181,7 +237,7 @@ async function handleApi(req, res, urlObj, broadcast) {
           completedMissionsCount: completed.length + 24,
           totalHours: Math.round(totalHours * 10) / 10,
         },
-        previewRequests: openReqs.slice(0, 6).map((r) => enrichRequest(r)),
+        previewRequests: openReqs.slice(0, 15).map((r) => enrichRequest(r)),
       });
     }
 
@@ -193,11 +249,11 @@ async function handleApi(req, res, urlObj, broadcast) {
     // 3. AUTH: REGISTER
     if (method === 'POST' && pathname === '/api/auth/register') {
       const body = await readJsonBody(req);
-      const role = body.role === 'institution' ? 'institution' : 'volunteer';
+      const role = ['institution', 'resident'].includes(body.role) ? body.role : 'volunteer';
       const email = String(body.email || '').trim().toLowerCase();
       const password = String(body.password || '');
       const name = String(body.name || '').trim();
-      const phone = String(body.phone || '').trim();
+      const rawPhone = String(body.phone || '').trim();
       const districtName = String(body.district || 'Śródmieście').trim();
 
       if (!name || name.length < 2) {
@@ -206,11 +262,16 @@ async function handleApi(req, res, urlObj, broadcast) {
       if (!email || !email.includes('@')) {
         return sendJson(res, 400, { error: 'Podaj poprawny adres e-mail.' });
       }
-      if (password.length < 6) {
-        return sendJson(res, 400, { error: 'Hasło musi mieć co najmniej 6 znaków.' });
-      }
-      if (db.data.users.some((u) => u.email.toLowerCase() === email)) {
+      if (db.data.users.some((u) => u.email && u.email.toLowerCase() === email)) {
         return sendJson(res, 409, { error: 'Konto z tym adresem e-mail już istnieje.' });
+      }
+
+      if (role === 'resident') {
+        if (password && password.length < 6) {
+          return sendJson(res, 400, { error: 'Hasło musi mieć co najmniej 6 znaków (lub zostaw puste, aby logować się kodem na e-mail).' });
+        }
+      } else if (password.length < 6) {
+        return sendJson(res, 400, { error: 'Hasło musi mieć co najmniej 6 znaków.' });
       }
 
       const districtObj = DISTRICTS.find((d) => d.name === districtName) || DISTRICTS[0];
@@ -223,6 +284,46 @@ async function handleApi(req, res, urlObj, broadcast) {
       const colors = ['#059669', '#2563EB', '#7C3AED', '#0891B2', '#D97706', '#4F46E5'];
       const avatarColor = colors[Math.floor(Math.random() * colors.length)];
 
+      if (role === 'resident') {
+        const effectivePassword = password || generateOtpCode() + generateOtpCode();
+        const residentUser = {
+          id: db.newId('usr_res'),
+          role: 'resident',
+          name,
+          email,
+          passwordHash: hashPassword(effectivePassword),
+          phone: rawPhone || '',
+          address: String(body.address || `Warszawa (${districtObj.name})`).trim(),
+          district: districtObj.name,
+          location,
+          bio: String(body.bio || 'Mieszkaniec korzystający ze wsparcia wolontariuszy WolontarJuż.').trim(),
+          rating: 5.0,
+          ratingsCount: 0,
+          verified: false,
+          otpVerified: false,
+          verificationChannel: 'email',
+          verificationStatus: 'pending_otp',
+          blocked: false,
+          avatarColor,
+          createdAt: new Date().toISOString(),
+        };
+        db.data.users.push(residentUser);
+        const otpRes = await issueOtpForUser(residentUser, email, 'register');
+        db.addAuditLog(
+          residentUser,
+          'Rejestracja mieszkańca (oczekuje na kod)',
+          `Wysłano kod weryfikacyjny na e-mail dla ${residentUser.name}.`
+        );
+        return sendJson(res, 201, {
+          requiresOtp: true,
+          pendingUserId: residentUser.id,
+          channel: 'email',
+          target: email,
+          delivered: otpRes.delivered,
+          demoCode: otpRes.demoCode,
+        });
+      }
+
       const newUser =
         role === 'volunteer'
           ? {
@@ -231,7 +332,7 @@ async function handleApi(req, res, urlObj, broadcast) {
               name,
               email,
               passwordHash: hashPassword(password),
-              phone: phone || '+48 600 000 000',
+              phone: rawPhone || '+48 600 000 000',
               district: districtObj.name,
               bio: String(body.bio || 'Nowy wolontariusz gotowy do niesienia pomocy w Warszawie.').trim(),
               skills: Array.isArray(body.skills) && body.skills.length ? body.skills : ['biblioteka', 'seniorzy'],
@@ -258,11 +359,11 @@ async function handleApi(req, res, urlObj, broadcast) {
               contactPerson: String(body.contactPerson || name).trim(),
               email,
               passwordHash: hashPassword(password),
-              phone: phone || '+48 22 000 00 00',
+              phone: rawPhone || '+48 22 000 00 00',
               address: String(body.address || `ul. Przykładowa 1, Warszawa (${districtObj.name})`).trim(),
               district: districtObj.name,
               location,
-              bio: String(body.bio || 'Instytucja zarejestrowana w systemie WoloGo.').trim(),
+              bio: String(body.bio || 'Instytucja zarejestrowana w systemie WolontarJuż.').trim(),
               openingHours: String(body.openingHours || 'Pon–Pt 9:00–17:00').trim(),
               rating: 0,
               ratingsCount: 0,
@@ -288,6 +389,180 @@ async function handleApi(req, res, urlObj, broadcast) {
       return sendJson(res, 201, { user: sanitizeUser(newUser) });
     }
 
+    // 3b. AUTH: VERIFY OTP (rejestracja lub logowanie kodem)
+    if (method === 'POST' && pathname === '/api/auth/verify-otp') {
+      const body = await readJsonBody(req);
+      const pendingUserId = String(body.pendingUserId || '').trim();
+      const code = String(body.code || '').trim();
+      const purpose = body.purpose === 'login' ? 'login' : 'register';
+
+      if (!code || code.length !== 6) {
+        return sendJson(res, 400, { error: 'Wpisz 6-cyfrowy kod weryfikacyjny.' });
+      }
+
+      const otpList = db.data.otpCodes || [];
+      const idx = otpList.findIndex((o) => o.userId === pendingUserId && o.purpose === purpose);
+      if (idx === -1) {
+        return sendJson(res, 404, { error: 'Kod wygasł lub nie istnieje. Wyślij nowy kod.' });
+      }
+      const otpRecord = otpList[idx];
+      if (otpRecord.expiresAt < Date.now()) {
+        otpList.splice(idx, 1);
+        db.save();
+        return sendJson(res, 400, { error: 'Kod wygasł. Kliknij „Wyślij kod ponownie”.' });
+      }
+      if (otpRecord.code !== code) {
+        otpRecord.attempts = (otpRecord.attempts || 0) + 1;
+        if (otpRecord.attempts >= 5) {
+          otpList.splice(idx, 1);
+          db.save();
+          return sendJson(res, 400, { error: 'Za dużo błędnych prób. Wyślij nowy kod.' });
+        }
+        db.save();
+        return sendJson(res, 400, { error: `Nieprawidłowy kod (pozostało prób: ${5 - otpRecord.attempts}).` });
+      }
+
+      const found = db.data.users.find((u) => u.id === pendingUserId);
+      if (!found) {
+        return sendJson(res, 404, { error: 'Nie znaleziono konta użytkownika.' });
+      }
+
+      otpList.splice(idx, 1);
+      found.otpVerified = true;
+      found.verified = true;
+      found.verificationStatus = 'approved';
+
+      const token = generateToken();
+      db.createSession(found.id, token);
+      db.addAuditLog(
+        found,
+        purpose === 'register' ? 'Potwierdzono konto kodem' : 'Logowanie kodem jednorazowym',
+        `${found.name} potwierdził(a) tożsamość (${otpRecord.channel}).`
+      );
+      setSessionCookie(res, token);
+      if (purpose === 'register') {
+        broadcast('user_registered', { role: found.role, name: found.name });
+      }
+      return sendJson(res, 200, { user: sanitizeUser(found) });
+    }
+
+    // 3c. AUTH: REQUEST LOGIN OTP (logowanie kodem na e-mail)
+    if (method === 'POST' && pathname === '/api/auth/request-login-otp') {
+      const body = await readJsonBody(req);
+      const emailLower = String(body.identifier || '').trim().toLowerCase();
+
+      if (!emailLower || !emailLower.includes('@')) {
+        return sendJson(res, 400, { error: 'Podaj poprawny adres e-mail.' });
+      }
+      const found = db.data.users.find((u) => u.email && u.email.toLowerCase() === emailLower);
+
+      if (!found) {
+        return sendJson(res, 404, { error: 'Nie znaleziono konta z tym adresem e-mail.' });
+      }
+      if (found.blocked) {
+        return sendJson(res, 403, { error: 'To konto zostało zablokowane przez administratora.' });
+      }
+
+      const otpRes = await issueOtpForUser(found, emailLower, 'login');
+      return sendJson(res, 200, {
+        requiresOtp: true,
+        pendingUserId: found.id,
+        channel: 'email',
+        target: emailLower,
+        delivered: otpRes.delivered,
+        demoCode: otpRes.demoCode,
+      });
+    }
+
+    // 3d. AUTH: RESEND OTP
+    if (method === 'POST' && pathname === '/api/auth/resend-otp') {
+      const body = await readJsonBody(req);
+      const pendingUserId = String(body.pendingUserId || '').trim();
+      const purpose = ['login', 'reset_password'].includes(body.purpose) ? body.purpose : 'register';
+      const found = db.data.users.find((u) => u.id === pendingUserId);
+      if (!found) {
+        return sendJson(res, 404, { error: 'Nie znaleziono konta.' });
+      }
+      const otpRes = await issueOtpForUser(found, found.email, purpose);
+      return sendJson(res, 200, { ok: true, delivered: otpRes.delivered, demoCode: otpRes.demoCode });
+    }
+
+    // 3e. AUTH: REQUEST PASSWORD RESET (kod na e-mail)
+    if (method === 'POST' && pathname === '/api/auth/request-password-reset') {
+      const body = await readJsonBody(req);
+      const emailLower = String(body.email || '').trim().toLowerCase();
+      if (!emailLower || !emailLower.includes('@')) {
+        return sendJson(res, 400, { error: 'Podaj poprawny adres e-mail.' });
+      }
+      const found = db.data.users.find((u) => u.email && u.email.toLowerCase() === emailLower);
+      if (!found) {
+        return sendJson(res, 404, { error: 'Nie znaleziono konta z takim adresem e-mail.' });
+      }
+      if (found.blocked) {
+        return sendJson(res, 403, { error: 'To konto jest zablokowane.' });
+      }
+      const otpRes = await issueOtpForUser(found, emailLower, 'reset_password');
+      return sendJson(res, 200, {
+        ok: true,
+        pendingUserId: found.id,
+        target: emailLower,
+        delivered: otpRes.delivered,
+        demoCode: otpRes.demoCode,
+      });
+    }
+
+    // 3f. AUTH: RESET PASSWORD WITH CODE
+    if (method === 'POST' && pathname === '/api/auth/reset-password') {
+      const body = await readJsonBody(req);
+      const pendingUserId = String(body.pendingUserId || '').trim();
+      const code = String(body.code || '').trim();
+      const newPassword = String(body.newPassword || '');
+
+      if (!code || code.length !== 6) {
+        return sendJson(res, 400, { error: 'Wpisz 6-cyfrowy kod z wiadomości e-mail.' });
+      }
+      if (newPassword.length < 6) {
+        return sendJson(res, 400, { error: 'Nowe hasło musi mieć co najmniej 6 znaków.' });
+      }
+
+      const otpList = db.data.otpCodes || [];
+      const idx = otpList.findIndex((o) => o.userId === pendingUserId && o.purpose === 'reset_password');
+      if (idx === -1) {
+        return sendJson(res, 404, { error: 'Kod wygasł lub nie istnieje. Wyślij nowy kod.' });
+      }
+      const otpRecord = otpList[idx];
+      if (otpRecord.expiresAt < Date.now()) {
+        otpList.splice(idx, 1);
+        db.save();
+        return sendJson(res, 400, { error: 'Kod wygasł. Wyślij kod ponownie.' });
+      }
+      if (otpRecord.code !== code) {
+        otpRecord.attempts = (otpRecord.attempts || 0) + 1;
+        if (otpRecord.attempts >= 5) {
+          otpList.splice(idx, 1);
+          db.save();
+          return sendJson(res, 400, { error: 'Za dużo błędnych prób. Wyślij nowy kod.' });
+        }
+        db.save();
+        return sendJson(res, 400, { error: `Nieprawidłowy kod (pozostało prób: ${5 - otpRecord.attempts}).` });
+      }
+
+      const found = db.data.users.find((u) => u.id === pendingUserId);
+      if (!found) {
+        return sendJson(res, 404, { error: 'Nie znaleziono konta użytkownika.' });
+      }
+
+      otpList.splice(idx, 1);
+      found.passwordHash = hashPassword(newPassword);
+      found.otpVerified = true;
+
+      const token = generateToken();
+      db.createSession(found.id, token);
+      db.addAuditLog(found, 'Zresetowano hasło', `Użytkownik ${found.name} ustawił nowe hasło kodem e-mail.`);
+      setSessionCookie(res, token);
+      return sendJson(res, 200, { user: sanitizeUser(found) });
+    }
+
     // 4. AUTH: LOGIN
     if (method === 'POST' && pathname === '/api/auth/login') {
       const body = await readJsonBody(req);
@@ -308,13 +583,14 @@ async function handleApi(req, res, urlObj, broadcast) {
       return sendJson(res, 200, { user: sanitizeUser(found) });
     }
 
-    // 5. AUTH: QUICK TEST LOGIN (3 tymczasowe przyciski testowe)
+    // 5. AUTH: QUICK TEST LOGIN (tymczasowe przyciski testowe)
     if (method === 'POST' && pathname === '/api/auth/quick-login') {
       const body = await readJsonBody(req);
       const roleMap = {
         admin: 'usr_admin',
         volunteer: 'usr_vol_1',
         institution: 'usr_inst_1',
+        resident: 'usr_res_1',
       };
       const targetId = roleMap[body.role];
       if (!targetId) {
@@ -363,6 +639,82 @@ async function handleApi(req, res, urlObj, broadcast) {
       return sendJson(res, 200, { user: sanitizeUser(user) });
     }
 
+    // 7b. CHANGE PASSWORD (zalogowany użytkownik)
+    if (method === 'POST' && pathname === '/api/auth/change-password') {
+      const body = await readJsonBody(req);
+      const newPassword = String(body.newPassword || '');
+      if (newPassword.length < 6) {
+        return sendJson(res, 400, { error: 'Nowe hasło musi mieć co najmniej 6 znaków.' });
+      }
+      user.passwordHash = hashPassword(newPassword);
+      db.addAuditLog(user, 'Zmieniono hasło', `Użytkownik ${user.name} zmienił hasło w ustawieniach.`);
+      return sendJson(res, 200, { ok: true });
+    }
+
+    // 7c. PERMANENT ACCOUNT DELETION (zalogowany użytkownik)
+    if (method === 'DELETE' && pathname === '/api/account') {
+      if (['usr_admin', 'usr_vol_1', 'usr_inst_1', 'usr_res_1'].includes(user.id)) {
+        return sendJson(res, 400, {
+          error: 'To konto demonstracyjne jest chronione przed usunięciem. Załóż nowe konto, aby przetestować trwałe usunięcie.',
+        });
+      }
+      // Zwolnij przyjęte misje wolontariusza lub anuluj otwarte zgłoszenia twórcy
+      for (const r of db.data.requests) {
+        if (r.volunteerId === user.id && ['przyjete', 'w_drodze', 'na_miejscu'].includes(r.status)) {
+          r.status = 'oczekujace';
+          r.volunteerId = null;
+          r.volunteerLocation = null;
+          r.etaMinutes = null;
+        }
+        if (r.institutionId === user.id && ['oczekujace', 'przyjete', 'w_drodze', 'na_miejscu', 'do_potwierdzenia', 'sporne'].includes(r.status)) {
+          r.status = 'anulowane';
+        }
+      }
+      // Usuń sesje użytkownika
+      for (const [tok, sess] of Object.entries(db.data.sessions || {})) {
+        if (sess && sess.userId === user.id) {
+          delete db.data.sessions[tok];
+        }
+      }
+      const idx = db.data.users.findIndex((u) => u.id === user.id);
+      if (idx !== -1) db.data.users.splice(idx, 1);
+      db.addAuditLog({ name: user.name, role: user.role }, 'Trwale usunięto konto', `Użytkownik ${user.name} usunął własne konto.`);
+      clearSessionCookie(res);
+      broadcast('admin_updated', { deletedUserId: user.id });
+      return sendJson(res, 200, { ok: true });
+    }
+
+    // 7d. REPORT PROBLEM TO ADMIN
+    if (method === 'POST' && pathname === '/api/problems') {
+      const body = await readJsonBody(req);
+      const description = String(body.description || '').trim();
+      const requestId = body.requestId ? String(body.requestId).trim() : null;
+      const subject = String(body.subject || (requestId ? 'Problem ze zleceniem' : 'Problem z aplikacją')).trim();
+
+      if (description.length < 3) {
+        return sendJson(res, 400, { error: 'Opisz krótko problem (min. 3 znaki).' });
+      }
+
+      db.data.problems = db.data.problems || [];
+      const prob = {
+        id: db.newId('prb'),
+        type: requestId ? 'problem_zadanie' : 'ogolne',
+        subject,
+        description: description.slice(0, 2000),
+        requestId,
+        authorId: user.id,
+        authorName: user.name,
+        authorRole: user.role,
+        status: 'otwarty',
+        createdAt: new Date().toISOString(),
+        resolvedAt: null,
+      };
+      db.data.problems.unshift(prob);
+      db.addAuditLog(user, 'Zgłoszono problem', `${subject}: ${description.slice(0, 90)}`);
+      broadcast('problem_created', { problem: prob });
+      return sendJson(res, 201, { problem: prob });
+    }
+
     // 8. VOLUNTEER ONLINE/OFFLINE STATUS
     if (method === 'PATCH' && pathname === '/api/volunteer/status') {
       if (user.role !== 'volunteer') {
@@ -383,7 +735,7 @@ async function handleApi(req, res, urlObj, broadcast) {
     // 9. REQUESTS LIST
     if (method === 'GET' && pathname === '/api/requests') {
       let list = db.data.requests;
-      if (user.role === 'institution') {
+      if (user.role === 'institution' || user.role === 'resident') {
         list = list.filter((r) => r.institutionId === user.id);
       } else if (user.role === 'volunteer') {
         // Wolontariusz widzi wszystkie otwarte oraz swoje (aktywne i zakończone)
@@ -396,10 +748,10 @@ async function handleApi(req, res, urlObj, broadcast) {
       return sendJson(res, 200, { requests: enriched });
     }
 
-    // 10. CREATE REQUEST (INSTITUTION)
+    // 10. CREATE REQUEST (INSTITUTION OR RESIDENT)
     if (method === 'POST' && pathname === '/api/requests') {
-      if (user.role !== 'institution') {
-        return sendJson(res, 403, { error: 'Tylko instytucje mogą zgłaszać zapotrzebowanie na pomoc.' });
+      if (user.role !== 'institution' && user.role !== 'resident') {
+        return sendJson(res, 403, { error: 'Tylko instytucje i mieszkańcy mogą zgłaszać zapotrzebowanie na pomoc.' });
       }
       const body = await readJsonBody(req);
       const title = String(body.title || '').trim();
@@ -517,13 +869,13 @@ async function handleApi(req, res, urlObj, broadcast) {
       if (method === 'POST' && action === 'status') {
         const body = await readJsonBody(req);
         const nextStatus = String(body.status || '');
-        const validStatuses = ['w_drodze', 'na_miejscu', 'zakonczone', 'anulowane', 'oczekujace'];
+        const validStatuses = ['w_drodze', 'na_miejscu', 'do_potwierdzenia', 'zakonczone', 'anulowane', 'oczekujace', 'sporne'];
         if (!validStatuses.includes(nextStatus)) {
           return sendJson(res, 400, { error: 'Nieprawidłowy status zlecenia.' });
         }
 
         const isOwnerVol = user.role === 'volunteer' && targetReq.volunteerId === user.id;
-        const isOwnerInst = user.role === 'institution' && targetReq.institutionId === user.id;
+        const isOwnerInst = (user.role === 'institution' || user.role === 'resident') && targetReq.institutionId === user.id;
         const isAdmin = user.role === 'admin';
 
         if (!isOwnerVol && !isOwnerInst && !isAdmin) {
@@ -533,7 +885,6 @@ async function handleApi(req, res, urlObj, broadcast) {
         const nowIso = new Date().toISOString();
 
         if (nextStatus === 'oczekujace' && isOwnerVol) {
-          // Wolontariusz rezygnuje z przyjętego zlecenia -> wraca do puli
           targetReq.status = 'oczekujace';
           targetReq.volunteerId = null;
           targetReq.volunteerLocation = null;
@@ -545,7 +896,6 @@ async function handleApi(req, res, urlObj, broadcast) {
           targetReq.updatedAt = nowIso;
           const vol = db.data.users.find((u) => u.id === targetReq.volunteerId);
           if (vol && vol.location) {
-            // Przesuń lekko bliżej celu na start
             targetReq.volunteerLocation = {
               lat: +(vol.location.lat + (targetReq.location.lat - vol.location.lat) * 0.25).toFixed(5),
               lng: +(vol.location.lng + (targetReq.location.lng - vol.location.lng) * 0.25).toFixed(5),
@@ -560,41 +910,110 @@ async function handleApi(req, res, urlObj, broadcast) {
           targetReq.etaMinutes = 0;
           targetReq.updatedAt = nowIso;
           db.addAuditLog(user, 'Dotarto na miejsce', `Wolontariusz rozpoczął pomoc przy „${targetReq.title}”.`);
+        } else if (nextStatus === 'do_potwierdzenia') {
+          targetReq.status = 'do_potwierdzenia';
+          targetReq.volunteerReportedDoneAt = nowIso;
+          targetReq.startedAt = targetReq.startedAt || nowIso;
+          targetReq.etaMinutes = 0;
+          targetReq.updatedAt = nowIso;
+          db.addAuditLog(user, 'Zgłoszono wykonanie pracy', `${user.name} oznaczył zlecenie „${targetReq.title}” jako wykonane — czeka na potwierdzenie.`);
         } else if (nextStatus === 'zakonczone') {
+          if (isOwnerVol) {
+            return sendJson(res, 403, { error: 'Zakończenie zlecenia musi potwierdzić instytucja lub zgłaszający.' });
+          }
           if (targetReq.status !== 'zakonczone') {
-            targetReq.status = 'zakonczone';
-            targetReq.completedAt = nowIso;
-            targetReq.startedAt = targetReq.startedAt || nowIso;
-            targetReq.etaMinutes = 0;
-            targetReq.updatedAt = nowIso;
-            // Nalicz godziny i punkty wolontariuszowi
-            const vol = db.data.users.find((u) => u.id === targetReq.volunteerId);
-            if (vol) {
-              vol.completedMissions = (vol.completedMissions || 0) + 1;
-              vol.totalHours = Math.round(((vol.totalHours || 0) + (targetReq.estimatedHours || 1)) * 10) / 10;
-              vol.points = (vol.points || 0) + Math.round((targetReq.estimatedHours || 1) * 50);
-              vol.badges = vol.badges || [];
-              if (targetReq.category === 'biblioteka' && !vol.badges.includes('Przyjaciel Bibliotek')) {
-                vol.badges.push('Przyjaciel Bibliotek');
-              }
-              if (vol.completedMissions >= 1 && !vol.badges.includes('Pierwsza Misja')) {
-                vol.badges.push('Pierwsza Misja');
-              }
-              if (vol.totalHours >= 45 && !vol.badges.includes('Złote Serce 45h+')) {
-                vol.badges.push('Złote Serce 45h+');
-              }
-            }
+            awardVolunteerHours(targetReq, nowIso);
             db.addAuditLog(user, 'Zakończono misję', `Zlecenie „${targetReq.title}” zostało pomyślnie zrealizowane (+${targetReq.estimatedHours}h).`);
           }
         } else if (nextStatus === 'anulowane') {
           targetReq.status = 'anulowane';
           targetReq.updatedAt = nowIso;
           db.addAuditLog(user, 'Anulowano zlecenie', `Zlecenie „${targetReq.title}” zostało anulowane.`);
+        } else if (nextStatus === 'sporne') {
+          targetReq.status = 'sporne';
+          targetReq.updatedAt = nowIso;
         }
 
         db.save();
         const enriched = enrichRequest(targetReq, user);
         broadcast('request_updated', { request: enriched });
+        return sendJson(res, 200, { request: enriched });
+      }
+
+      // CONFIRM COMPLETION BY INSTITUTION / RESIDENT (TAK | UWAGI | NIE)
+      if (method === 'POST' && action === 'confirm') {
+        const isOwnerInst = (user.role === 'institution' || user.role === 'resident') && targetReq.institutionId === user.id;
+        const isAdmin = user.role === 'admin';
+        if (!isOwnerInst && !isAdmin) {
+          return sendJson(res, 403, { error: 'Tylko zgłaszający lub administrator może potwierdzić wykonanie zlecenia.' });
+        }
+
+        const body = await readJsonBody(req);
+        const decision = ['tak', 'uwagi', 'nie'].includes(body.decision) ? body.decision : null;
+        const note = String(body.note || '').trim();
+        if (!decision) {
+          return sendJson(res, 400, { error: 'Wybierz jedną z opcji: TAK, NIE lub TAK, ALE MAM UWAGI.' });
+        }
+        if ((decision === 'nie' || decision === 'uwagi') && note.length < 3) {
+          return sendJson(res, 400, { error: 'Wpisz wyjaśnienie lub treść uwag (min. 3 znaki).' });
+        }
+
+        const nowIso = new Date().toISOString();
+        targetReq.confirmation = {
+          decision,
+          note: note.slice(0, 1500),
+          confirmedBy: user.name,
+          confirmedAt: nowIso,
+        };
+
+        db.data.problems = db.data.problems || [];
+
+        if (decision === 'tak') {
+          if (targetReq.status !== 'zakonczone') {
+            awardVolunteerHours(targetReq, nowIso);
+          }
+          db.addAuditLog(user, 'Potwierdzono wykonanie (TAK)', `Potwierdzono zlecenie „${targetReq.title}” (+${targetReq.estimatedHours}h).`);
+        } else if (decision === 'uwagi') {
+          if (targetReq.status !== 'zakonczone') {
+            awardVolunteerHours(targetReq, nowIso);
+          }
+          db.data.problems.unshift({
+            id: db.newId('prb'),
+            type: 'uwagi_zadanie',
+            subject: 'Potwierdzono z uwagami (TAK, ALE MAM UWAGI)',
+            description: note.slice(0, 1500),
+            requestId: targetReq.id,
+            authorId: user.id,
+            authorName: user.name,
+            authorRole: user.role,
+            status: 'otwarty',
+            createdAt: nowIso,
+            resolvedAt: null,
+          });
+          db.addAuditLog(user, 'Potwierdzono z uwagami', `Zlecenie „${targetReq.title}” potwierdzone z uwagą: ${note.slice(0, 90)}`);
+        } else if (decision === 'nie') {
+          targetReq.status = 'sporne';
+          targetReq.updatedAt = nowIso;
+          db.data.problems.unshift({
+            id: db.newId('prb'),
+            type: 'odmowa_potwierdzenia',
+            subject: 'Zgłoszono niewykonanie pracy (NIE)',
+            description: note.slice(0, 1500),
+            requestId: targetReq.id,
+            authorId: user.id,
+            authorName: user.name,
+            authorRole: user.role,
+            status: 'otwarty',
+            createdAt: nowIso,
+            resolvedAt: null,
+          });
+          db.addAuditLog(user, 'Odmowa potwierdzenia (NIE)', `Zgłoszono niewykonanie zlecenia „${targetReq.title}”: ${note.slice(0, 90)}`);
+        }
+
+        db.save();
+        const enriched = enrichRequest(targetReq, user);
+        broadcast('request_updated', { request: enriched });
+        broadcast('problem_created', {});
         return sendJson(res, 200, { request: enriched });
       }
 
@@ -625,7 +1044,7 @@ async function handleApi(req, res, urlObj, broadcast) {
         const comment = String(body.comment || '').trim();
         const ratingObj = { stars, comment, createdAt: new Date().toISOString() };
 
-        if (user.role === 'institution' && targetReq.institutionId === user.id) {
+        if ((user.role === 'institution' || user.role === 'resident') && targetReq.institutionId === user.id) {
           targetReq.ratingByInstitution = ratingObj;
           if (targetReq.volunteerId) recalculateUserRating(targetReq.volunteerId);
         } else if (user.role === 'volunteer' && targetReq.volunteerId === user.id) {
@@ -702,6 +1121,13 @@ async function handleApi(req, res, urlObj, broadcast) {
         const volunteers = users.filter((u) => u.role === 'volunteer');
         const institutions = users.filter((u) => u.role === 'institution');
         const pendingInstitutions = institutions.filter((i) => i.verificationStatus === 'pending');
+        const problems = (db.data.problems || []).map((p) => {
+          const linked = p.requestId ? db.data.requests.find((r) => r.id === p.requestId) : null;
+          return {
+            ...p,
+            requestTitle: linked ? linked.title : null,
+          };
+        });
 
         return sendJson(res, 200, {
           kpis: {
@@ -711,16 +1137,34 @@ async function handleApi(req, res, urlObj, broadcast) {
             institutionsCount: institutions.length,
             verifiedInstitutions: institutions.filter((i) => i.verified).length,
             pendingInstitutionsCount: pendingInstitutions.length,
-            activeMissions: requests.filter((r) => ['oczekujace', 'przyjete', 'w_drodze', 'na_miejscu'].includes(r.status)).length,
+            openProblemsCount: problems.filter((p) => p.status === 'otwarty').length,
+            activeMissions: requests.filter((r) => ['oczekujace', 'przyjete', 'w_drodze', 'na_miejscu', 'do_potwierdzenia', 'sporne'].includes(r.status)).length,
             completedMissions: requests.filter((r) => r.status === 'zakonczone').length,
             totalHours: Math.round(volunteers.reduce((s, v) => s + (v.totalHours || 0), 0) * 10) / 10,
           },
           categoryCounts,
           pendingInstitutions,
+          problems,
           users,
           requests,
           auditLogs: db.data.auditLogs.slice(0, 60),
         });
+      }
+
+      const resolveProbMatch = pathname.match(/^\/api\/admin\/problems\/([^/]+)\/resolve$/);
+      if (method === 'POST' && resolveProbMatch) {
+        db.data.problems = db.data.problems || [];
+        const targetProb = db.data.problems.find((p) => p.id === resolveProbMatch[1]);
+        if (!targetProb) return sendJson(res, 404, { error: 'Nie znaleziono zgłoszenia problemu.' });
+        targetProb.status = targetProb.status === 'rozwiazany' ? 'otwarty' : 'rozwiazany';
+        targetProb.resolvedAt = targetProb.status === 'rozwiazany' ? new Date().toISOString() : null;
+        db.addAuditLog(
+          user,
+          targetProb.status === 'rozwiazany' ? 'Rozwiązano zgłoszenie problemu' : 'Ponownie otwarto zgłoszenie problemu',
+          `${targetProb.subject} (autor: ${targetProb.authorName})`
+        );
+        broadcast('admin_updated', { problemId: targetProb.id });
+        return sendJson(res, 200, { problem: targetProb });
       }
 
       const verifyMatch = pathname.match(/^\/api\/admin\/users\/([^/]+)\/verify$/);
@@ -762,7 +1206,7 @@ async function handleApi(req, res, urlObj, broadcast) {
         const idx = db.data.users.findIndex((u) => u.id === deleteMatch[1]);
         if (idx === -1) return sendJson(res, 404, { error: 'Nie znaleziono użytkownika.' });
         const target = db.data.users[idx];
-        if (target.role === 'admin' || ['usr_vol_1', 'usr_inst_1'].includes(target.id)) {
+        if (target.role === 'admin' || ['usr_vol_1', 'usr_inst_1', 'usr_res_1'].includes(target.id)) {
           return sendJson(res, 400, { error: 'Nie można usunąć głównych kont demonstracyjnych.' });
         }
         db.data.users.splice(idx, 1);

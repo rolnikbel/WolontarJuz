@@ -6,7 +6,10 @@ window.WoloViewsAuth = (function () {
     const meta = state.meta || { categories: [], institutionTypes: [], districts: [], stats: {}, previewRequests: [] };
     const stats = meta.stats || {};
     let panelTab = state.landingPanelTab || 'preview'; // 'preview' | 'login' | 'register'
-    let regRole = state.regRole || 'volunteer';
+    let loginMethod = 'password'; // 'password' | 'otp'
+    let regRole = state.regRole || 'resident'; // 'resident' | 'volunteer' | 'institution'
+    let otpPending = null; // { pendingUserId, channel: 'email', target, purpose, delivered, demoCode }
+    let resetMode = null; // null | { step: 'request' } | { step: 'confirm', pendingUserId, target, demoCode }
     let selectedSkills = ['biblioteka', 'seniorzy'];
     let previewSelectedId = meta.previewRequests?.[0]?.id || null;
 
@@ -77,7 +80,11 @@ window.WoloViewsAuth = (function () {
               </div>
               <div id="auth-error-box"></div>
               ${
-                panelTab === 'preview'
+                resetMode
+                  ? renderResetPasswordStep(resetMode)
+                  : otpPending
+                  ? renderOtpStep(otpPending)
+                  : panelTab === 'preview'
                   ? renderLiveShowcase(topLiveTasks, stats)
                   : panelTab === 'login'
                   ? renderLoginForm()
@@ -217,7 +224,59 @@ window.WoloViewsAuth = (function () {
       mountPreviewMap();
     }
 
+    function shortInstLabel(req) {
+      const name = req.institution?.name || req.district || 'Zgłoszenie';
+      if (name.toLowerCase().includes('biblioteka')) return 'Biblioteka';
+      if (name.toLowerCase().includes('seniora')) return 'Dom Seniora';
+      if (name.toLowerCase().includes('łapa') || req.category === 'zwierzeta') return 'Schronisko';
+      if (name.toLowerCase().includes('kultury')) return 'Dom Kultury';
+      return name.length > 16 ? name.slice(0, 15).trim() + '…' : name;
+    }
+
+    function pinStyleForRequest(req, shortTxt) {
+      const txt = (shortTxt || '').toLowerCase();
+      if (req.category === 'zwierzeta' || txt.includes('schronisko')) {
+        return {
+          color: '#DC4C3E',
+          // Mini serce (10x10 viewBox)
+          svgIcon: '<path d="M5 8.6C5 8.6 1.2 6.1 1.2 3.4C1.2 2.2 2.1 1.3 3.2 1.3C3.9 1.3 4.6 1.7 5 2.3C5.4 1.7 6.1 1.3 6.8 1.3C7.9 1.3 8.8 2.2 8.8 3.4C8.8 6.1 5 8.6 5 8.6Z" fill="none" stroke="#FFFFFF" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"/>',
+        };
+      }
+      if (txt.includes('biblioteka') || req.category === 'biblioteka') {
+        return {
+          color: '#15803D',
+          // Mini otwarta książka / biblioteka (10x10)
+          svgIcon: '<path d="M5 2.4C4.2 1.9 2.8 1.8 1.4 2.1V7.9C2.8 7.6 4.2 7.7 5 8.2M5 2.4C5.8 1.9 7.2 1.8 8.6 2.1V7.9C7.2 7.6 5.8 7.7 5 8.2M5 2.4V8.2" fill="none" stroke="#FFFFFF" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"/>',
+        };
+      }
+      if (txt.includes('kultury') || ['kultura', 'wydarzenia', 'edukacja'].includes(req.category)) {
+        return {
+          color: '#0D9488',
+          // Mini budynek kultury / kolumny (10x10)
+          svgIcon: '<path d="M1.3 3.8L5 1.5L8.7 3.8M2.3 3.8V8.2M5 3.8V8.2M7.7 3.8V8.2M1.3 8.4H8.7" fill="none" stroke="#FFFFFF" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"/>',
+        };
+      }
+      if (txt.includes('seniora') || req.category === 'seniorzy') {
+        return {
+          color: '#439678',
+          // Mini dom seniora (10x10)
+          svgIcon: '<path d="M1.4 4.6L5 1.6L8.6 4.6M2.5 4.2V8.5H7.5V4.2" fill="none" stroke="#FFFFFF" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"/>',
+        };
+      }
+      if (req.urgency === 'pilne') {
+        return {
+          color: '#DC4C3E',
+          svgIcon: '<circle cx="5" cy="5" r="3.2" fill="none" stroke="#FFFFFF" stroke-width="1.3"/>',
+        };
+      }
+      return {
+        color: '#15803D',
+        svgIcon: '<circle cx="5" cy="5" r="3.2" fill="none" stroke="#FFFFFF" stroke-width="1.3"/>',
+      };
+    }
+
     function renderLiveShowcase(tasks, stats) {
+      const allPreview = meta.previewRequests || [];
       const fallbackTasks = [
         {
           id: 'req_101',
@@ -235,73 +294,92 @@ window.WoloViewsAuth = (function () {
         },
       ];
       const list = tasks.length ? tasks : fallbackTasks;
+      const geo = window.WarsawGeo;
+
+      const districtsSvg = geo
+        ? geo.districts
+            .map((d) => {
+              // Drobne korekty etykiet dla małych dzielnic w centrum
+              let lx = d.cx;
+              let ly = d.cy;
+              if (d.name === 'Praga-Północ') { lx -= 4; ly -= 4; }
+              if (d.name === 'Praga-Południe') { lx += 6; ly += 4; }
+              if (d.name === 'Śródmieście') { lx -= 6; ly -= 3; }
+              return `
+                <path d="${d.path}" fill="#EAE6DC" stroke="#D3CFC4" stroke-width="0.9" stroke-linejoin="round"/>
+                <text x="${lx}" y="${ly}" text-anchor="middle" font-size="6.4" font-weight="600" fill="#636A64" letter-spacing="0.05em">${esc(d.name.toUpperCase())}</text>
+              `;
+            })
+            .join('')
+        : '';
+
+      const pinsSvg = geo
+        ? allPreview
+            .filter((r) => r.location && r.location.lat && r.location.lng)
+            .map((r) => {
+              const pt = geo.project(r.location.lat, r.location.lng);
+              const shortTxt = shortInstLabel(r);
+              const st = pinStyleForRequest(r, shortTxt);
+              const pillW = Math.max(68, shortTxt.length * 5.5 + 26);
+              // Jeśli punkt jest na zachód od Śródmieścia (Wola/Ochota/Ursus), etykietę daj w lewo, a Śródmieście i Pragę w prawo
+              const placeLeft = pt.x < 180;
+              const pillX = placeLeft ? -(pillW + 10) : 10;
+
+              return `
+                <g class="hero-geo-pin" data-showcase-task="${r.id}" transform="translate(${pt.x.toFixed(1)}, ${pt.y.toFixed(1)})" style="cursor:pointer;">
+                  <circle r="11" fill="${st.color}" opacity="0.18" class="map-pulse"/>
+                  <circle r="5.2" fill="${st.color}" stroke="#FFFFFF" stroke-width="2"/>
+                  <g transform="translate(${pillX}, -9)">
+                    <rect width="${pillW}" height="18" rx="5" fill="${st.color}" stroke="#FFFFFF" stroke-width="1"/>
+                    <g transform="translate(6, 4)">${st.svgIcon}</g>
+                    <text x="${(pillW + 11) / 2}" y="12" text-anchor="middle" font-size="7.8" font-weight="700" fill="#FFFFFF">${esc(shortTxt)}</text>
+                  </g>
+                </g>
+              `;
+            })
+            .join('')
+        : '';
 
       return `
         <div>
-          <!-- Widżet podglądu żywej mapy Warszawy z zielonymi znacznikami wolontariuszy -->
+          <!-- Dokładna mapa administracyjna Warszawy (18 dzielnic) w ciepłej jasnej tonacji -->
           <div class="live-mini-map-wrap">
-            <svg class="live-mini-map-svg" viewBox="0 0 460 210" preserveAspectRatio="xMidYMid slice" aria-label="Podgląd mapy Warszawy">
-              <rect width="460" height="210" fill="#0D1510"/>
-              <g stroke="rgba(167,243,208,0.05)" stroke-width="1">
-                <line x1="75" y1="0" x2="75" y2="210"/>
-                <line x1="150" y1="0" x2="150" y2="210"/>
-                <line x1="225" y1="0" x2="225" y2="210"/>
-                <line x1="300" y1="0" x2="300" y2="210"/>
-                <line x1="375" y1="0" x2="375" y2="210"/>
-                <line x1="0" y1="55" x2="460" y2="55"/>
-                <line x1="0" y1="110" x2="460" y2="110"/>
-                <line x1="0" y1="165" x2="460" y2="165"/>
-              </g>
-              <!-- Parki -->
-              <ellipse cx="195" cy="142" rx="28" ry="15" fill="#142E20" stroke="rgba(167,243,208,0.14)"/>
-              <ellipse cx="295" cy="84" rx="24" ry="14" fill="#142E20" stroke="rgba(167,243,208,0.14)"/>
-              <!-- Wisła -->
-              <path d="M 325 210 Q 290 120 250 0" fill="none" stroke="#10252C" stroke-width="20" stroke-linecap="round"/>
-              <path d="M 325 210 Q 290 120 250 0" fill="none" stroke="#163540" stroke-width="10" stroke-linecap="round"/>
-              <!-- Główne ulice -->
-              <path d="M 55 112 L 420 96" fill="none" stroke="#1A2E23" stroke-width="3.5" stroke-linecap="round"/>
-              <path d="M 215 10 L 215 198" fill="none" stroke="#1A2E23" stroke-width="3.5" stroke-linecap="round"/>
-              <path d="M 110 40 L 370 160" fill="none" stroke="#1A2E23" stroke-width="2.5" stroke-linecap="round"/>
-              <!-- Trasa dojazdu -->
-              <path d="M 176 92 Q 198 112 224 128" fill="none" stroke="#34D399" stroke-width="1.8" class="map-route-line" stroke-linecap="round"/>
-              <!-- Zielone znaczniki dostępnych wolontariuszy -->
-              <g transform="translate(176, 92)">
-                <circle r="13" fill="#34D399" opacity="0.22" class="map-pulse"/>
-                <circle r="6" fill="#34D399" stroke="#0D1510" stroke-width="2"/>
-              </g>
-              <g transform="translate(248, 148)">
-                <circle r="11" fill="#34D399" opacity="0.18" class="map-pulse"/>
-                <circle r="5.5" fill="#34D399" stroke="#0D1510" stroke-width="2"/>
-              </g>
-              <g transform="translate(308, 66)">
-                <circle r="11" fill="#34D399" opacity="0.18" class="map-pulse"/>
-                <circle r="5.5" fill="#34D399" stroke="#0D1510" stroke-width="2"/>
-              </g>
-              <!-- Znaczniki instytucji -->
-              <g transform="translate(224, 128)">
-                <circle r="7" fill="#102319" stroke="#60A5FA" stroke-width="2"/>
-                <rect x="11" y="-9" width="70" height="17" rx="5" fill="#102319" stroke="rgba(167,243,208,0.22)"/>
-                <text x="46" y="3" text-anchor="middle" font-size="9" font-weight="600" fill="#F3F6F4">Biblioteka</text>
-              </g>
-              <g transform="translate(332, 88)">
-                <circle r="7" fill="#102319" stroke="#FBBF24" stroke-width="2"/>
-                <rect x="11" y="-9" width="72" height="17" rx="5" fill="#102319" stroke="rgba(167,243,208,0.22)"/>
-                <text x="47" y="3" text-anchor="middle" font-size="9" font-weight="600" fill="#F3F6F4">Schronisko</text>
-              </g>
-              <!-- Etykiety dzielnic -->
-              <text x="118" y="88" font-size="9" fill="#66786E" font-weight="600">Wola</text>
-              <text x="205" y="72" font-size="9" fill="#66786E" font-weight="600">Śródmieście</text>
-              <text x="348" y="138" font-size="9" fill="#66786E" font-weight="600">Praga</text>
+            <svg class="live-mini-map-svg" viewBox="0 0 ${geo ? geo.width : 460} ${geo ? geo.height : 380}" preserveAspectRatio="xMidYMid meet" aria-label="Mapa 18 dzielnic Warszawy">
+              <defs>
+                <radialGradient id="warsawGlow" cx="50%" cy="52%" r="60%">
+                  <stop offset="0%" stop-color="#F7F5F0" stop-opacity="1"/>
+                  <stop offset="100%" stop-color="#EFECE4" stop-opacity="1"/>
+                </radialGradient>
+                ${geo ? `<clipPath id="warsawClip"><path d="${geo.outerPath}"/></clipPath>` : ''}
+              </defs>
+              <rect width="${geo ? geo.width : 460}" height="${geo ? geo.height : 380}" fill="url(#warsawGlow)"/>
+
+              <!-- Nagłówek mapy -->
+              <text x="${geo ? geo.width / 2 : 230}" y="22" text-anchor="middle" font-size="13.5" font-weight="700" fill="#181A18" letter-spacing="0.14em">WARSZAWA</text>
+
+              <!-- 18 dzielnic Warszawy -->
+              ${districtsSvg}
+
+              <!-- Wisła przycięta dokładnie do granic Warszawy (#BBD4DE) -->
+              ${
+                geo
+                  ? `<g clip-path="url(#warsawClip)">
+                       <path d="${geo.wislaPath}" fill="none" stroke="#A7C4D0" stroke-width="11.5" stroke-linecap="butt" stroke-linejoin="round"/>
+                       <path d="${geo.wislaPath}" fill="none" stroke="#BBD4DE" stroke-width="8.5" stroke-linecap="butt" stroke-linejoin="round"/>
+                     </g>`
+                  : ''
+              }
+
+              <!-- Zewnętrzna granica Warszawy w leśnej zieleni -->
+              ${
+                geo
+                  ? `<path d="${geo.outerPath}" fill="none" stroke="#15803D" stroke-width="1.75" stroke-linejoin="round"/>`
+                  : ''
+              }
+
+              <!-- Dynamiczne punkty instytucji na prawdziwych współrzędnych -->
+              ${pinsSvg}
             </svg>
-            <div class="live-mini-overlay">
-              <span class="live-pill">
-                <span class="status-dot" style="color:#34D399"></span>
-                <span>Warszawa · mapa na żywo</span>
-              </span>
-              <span class="live-pill">
-                <span>${stats.onlineVolunteersCount ?? 2} wolontariuszy online</span>
-              </span>
-            </div>
           </div>
 
           <!-- Dwie aktualne karty zadań ze statusem "Aktywne teraz" -->
@@ -337,27 +415,159 @@ window.WoloViewsAuth = (function () {
       `;
     }
 
+    function renderOtpStep(otp) {
+      return `
+        <div>
+          <div style="margin-bottom:14px;">
+            <div style="font-size:16px;font-weight:600;margin-bottom:4px;">Wpisz kod potwierdzający</div>
+            <div style="font-size:13px;color:var(--ink-muted);">
+              Wysłaliśmy 6-cyfrowy kod na adres <strong style="color:var(--ink);">${esc(otp.target)}</strong>.
+            </div>
+          </div>
+
+          ${
+            otp.demoCode
+              ? `<div style="margin-bottom:14px;padding:12px 14px;background:var(--accent-emerald-bg);border:1px solid var(--accent-emerald-border);border-radius:var(--radius-sm);font-size:13px;color:var(--ink);">
+                   <div style="font-weight:600;color:var(--accent);margin-bottom:2px;">Tryb testowy (bez klucza e-mail Resend)</div>
+                   <div>Twój wygenerowany kod to: <strong style="font-size:16px;letter-spacing:0.12em;">${esc(otp.demoCode)}</strong></div>
+                 </div>`
+              : ''
+          }
+
+          <form id="otp-verify-form">
+            <div class="form-group">
+              <label class="form-label">6-cyfrowy kod</label>
+              <input type="text" name="code" class="input otp-code-input" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" placeholder="000000" autocomplete="one-time-code" required />
+            </div>
+            <button type="submit" class="btn btn-primary btn-lg btn-block">
+              Potwierdź i zaloguj się
+            </button>
+          </form>
+
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-top:12px;gap:8px;flex-wrap:wrap;">
+            <button type="button" class="btn btn-ghost btn-sm" id="otp-back-btn">${icon('arrow-left', 13)} Wróć</button>
+            <button type="button" class="btn btn-outline btn-sm" id="otp-resend-btn">${icon('refresh-cw', 13)} Wyślij kod ponownie</button>
+          </div>
+        </div>
+      `;
+    }
+
+    function renderResetPasswordStep(rm) {
+      if (rm.step === 'request') {
+        return `
+          <div>
+            <div style="margin-bottom:14px;">
+              <div style="font-size:16px;font-weight:600;margin-bottom:4px;">Zresetuj hasło</div>
+              <div style="font-size:13px;color:var(--ink-muted);">
+                Podaj adres e-mail swojego konta. Wyślemy na niego 6-cyfrowy kod do ustawienia nowego hasła.
+              </div>
+            </div>
+            <form id="pw-reset-request-form">
+              <div class="form-group">
+                <label class="form-label">Adres e-mail *</label>
+                <input type="email" name="email" class="input" placeholder="twoj@email.pl" required />
+              </div>
+              <button type="submit" class="btn btn-primary btn-lg btn-block">Wyślij kod resetujący</button>
+            </form>
+            <div style="margin-top:12px;">
+              <button type="button" class="btn btn-ghost btn-sm" id="pw-reset-cancel-btn">${icon('arrow-left', 13)} Wróć do logowania</button>
+            </div>
+          </div>
+        `;
+      }
+      return `
+        <div>
+          <div style="margin-bottom:14px;">
+            <div style="font-size:16px;font-weight:600;margin-bottom:4px;">Ustaw nowe hasło</div>
+            <div style="font-size:13px;color:var(--ink-muted);">
+              Wpisz 6-cyfrowy kod wysłany na <strong style="color:var(--ink);">${esc(rm.target)}</strong> oraz nowe hasło.
+            </div>
+          </div>
+          ${
+            rm.demoCode
+              ? `<div style="margin-bottom:14px;padding:12px 14px;background:var(--accent-emerald-bg);border:1px solid var(--accent-emerald-border);border-radius:var(--radius-sm);font-size:13px;color:var(--ink);">
+                   <div style="font-weight:600;color:var(--accent);margin-bottom:2px;">Tryb testowy (bez klucza e-mail Resend)</div>
+                   <div>Kod resetujący hasło: <strong style="font-size:16px;letter-spacing:0.12em;">${esc(rm.demoCode)}</strong></div>
+                 </div>`
+              : ''
+          }
+          <form id="pw-reset-confirm-form">
+            <div class="form-group">
+              <label class="form-label">6-cyfrowy kod *</label>
+              <input type="text" name="code" class="input otp-code-input" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" placeholder="000000" required />
+            </div>
+            <div class="form-group">
+              <label class="form-label">Nowe hasło (min. 6 znaków) *</label>
+              <input type="password" name="pw1" class="input" minlength="6" placeholder="••••••••" required />
+            </div>
+            <div class="form-group">
+              <label class="form-label">Powtórz nowe hasło *</label>
+              <input type="password" name="pw2" class="input" minlength="6" placeholder="••••••••" required />
+            </div>
+            <button type="submit" class="btn btn-primary btn-lg btn-block">Zapisz nowe hasło i zaloguj</button>
+          </form>
+          <div style="margin-top:12px;">
+            <button type="button" class="btn btn-ghost btn-sm" id="pw-reset-cancel-btn">${icon('arrow-left', 13)} Anuluj</button>
+          </div>
+        </div>
+      `;
+    }
+
     function renderLoginForm() {
       return `
-        <form id="login-form">
-          <div class="form-group">
-            <label class="form-label">Adres e-mail</label>
-            <input type="email" name="email" class="input" placeholder="marek@wolontariusz.pl" required />
+        <div>
+          <div class="role-selector" style="grid-template-columns:1fr 1fr;margin-bottom:14px;">
+            <button type="button" class="role-option ${loginMethod === 'password' ? 'active' : ''}" data-login-method="password">
+              <strong>Hasłem</strong>
+              <small>E-mail i hasło</small>
+            </button>
+            <button type="button" class="role-option ${loginMethod === 'otp' ? 'active' : ''}" data-login-method="otp">
+              <strong>Kodem na e-mail</strong>
+              <small>Bez pamiętania hasła</small>
+            </button>
           </div>
-          <div class="form-group">
-            <label class="form-label">Hasło</label>
-            <input type="password" name="password" class="input" placeholder="••••••••" required />
-          </div>
-          <button type="submit" class="btn btn-primary btn-lg btn-block" style="margin-top:6px;">
-            Zaloguj się
-          </button>
-          <div style="margin-top:16px;padding:12px 14px;background:rgba(11,15,12,0.55);border:1px solid var(--border);border-radius:var(--radius-sm);font-size:12.5px;color:var(--ink-muted);line-height:1.65;">
-            <div style="color:var(--ink);font-weight:600;margin-bottom:4px;">Konta testowe do logowania ręcznego</div>
+
+          ${
+            loginMethod === 'password'
+              ? `
+                <form id="login-form">
+                  <div class="form-group">
+                    <label class="form-label">Adres e-mail</label>
+                    <input type="email" name="email" class="input" placeholder="marek@wolontariusz.pl" required />
+                  </div>
+                  <div class="form-group">
+                    <div style="display:flex;justify-content:space-between;align-items:center;">
+                      <label class="form-label">Hasło</label>
+                      <button type="button" id="forgot-pw-link" style="background:none;border:none;color:var(--accent);font-size:12px;cursor:pointer;padding:0;margin-bottom:5px;">Nie pamiętasz hasła?</button>
+                    </div>
+                    <input type="password" name="password" class="input" placeholder="••••••••" required />
+                  </div>
+                  <button type="submit" class="btn btn-primary btn-lg btn-block" style="margin-top:6px;">
+                    Zaloguj się
+                  </button>
+                </form>
+              `
+              : `
+                <form id="login-otp-request-form">
+                  <div class="form-group">
+                    <label class="form-label">Adres e-mail, na który wyślemy kod *</label>
+                    <input type="email" name="identifier" class="input" placeholder="zofia@mieszkaniec.pl" required />
+                  </div>
+                  <button type="submit" class="btn btn-primary btn-lg btn-block" style="margin-top:6px;">
+                    Wyślij jednorazowy kod na e-mail
+                  </button>
+                </form>
+              `
+          }
+
+          <div style="margin-top:16px;padding:12px 14px;background:#FAF9F6;border:1px solid var(--border);border-radius:var(--radius-sm);font-size:12.5px;color:var(--ink-muted);line-height:1.65;">
+            <div style="color:var(--ink);font-weight:600;margin-bottom:4px;">Konta testowe</div>
+            <div>Mieszkaniec (senior): <span style="color:var(--ink-secondary);">zofia@mieszkaniec.pl</span> / <span style="color:var(--ink-secondary);">pomoc123</span> (tel. <span style="color:var(--ink-secondary);">+48 501 222 333</span>)</div>
             <div>Administrator: <span style="color:var(--ink-secondary);">admin@wologo.pl</span> / <span style="color:var(--ink-secondary);">admin123</span></div>
             <div>Wolontariusz: <span style="color:var(--ink-secondary);">marek@wolontariusz.pl</span> / <span style="color:var(--ink-secondary);">wolo123</span></div>
             <div>Biblioteka: <span style="color:var(--ink-secondary);">kontakt@biblioteka-mickiewicza.pl</span> / <span style="color:var(--ink-secondary);">inst123</span></div>
           </div>
-        </form>
+        </div>
       `;
     }
 
@@ -379,13 +589,17 @@ window.WoloViewsAuth = (function () {
 
       return `
         <div class="role-selector">
+          <button type="button" class="role-option ${role === 'resident' ? 'active' : ''}" data-reg-role="resident">
+            <strong>Potrzebuję pomocy</strong>
+            <small>Dla seniorów i mieszkańców</small>
+          </button>
           <button type="button" class="role-option ${role === 'volunteer' ? 'active' : ''}" data-reg-role="volunteer">
             <strong>Wolontariusz</strong>
-            <small>Pomoc dla placówek w okolicy</small>
+            <small>Chcę pomagać w okolicy</small>
           </button>
           <button type="button" class="role-option ${role === 'institution' ? 'active' : ''}" data-reg-role="institution">
             <strong>Instytucja</strong>
-            <small>Biblioteka, DPS, szkoła, NGO</small>
+            <small>Biblioteka, DPS, szkoła</small>
           </button>
         </div>
 
@@ -393,68 +607,101 @@ window.WoloViewsAuth = (function () {
           <div class="form-grid">
             <div class="form-group full">
               <label class="form-label">${role === 'institution' ? 'Nazwa instytucji *' : 'Imię i nazwisko *'}</label>
-              <input type="text" name="name" class="input" placeholder="${role === 'institution' ? 'Biblioteka Dzielnicowa nr 7' : 'Jan Kowalski'}" required />
+              <input type="text" name="name" class="input" placeholder="${role === 'institution' ? 'Biblioteka Dzielnicowa nr 7' : role === 'resident' ? 'np. Janina Nowak' : 'Jan Kowalski'}" required />
             </div>
 
             ${
-              role === 'institution'
+              role === 'resident'
                 ? `
               <div class="form-group">
-                <label class="form-label">Typ placówki *</label>
-                <select name="institutionType" class="select">${instTypeOptions}</select>
+                <label class="form-label">Adres e-mail (wyślemy na niego kod) *</label>
+                <input type="email" name="email" class="input" placeholder="janina@poczta.pl" required />
               </div>
               <div class="form-group">
-                <label class="form-label">NIP lub KRS</label>
-                <input type="text" name="nip" class="input" placeholder="525-000-11-22" />
+                <label class="form-label">Numer telefonu (do kontaktu)</label>
+                <input type="tel" name="phone" class="input" placeholder="+48 501 222 333" />
               </div>
               <div class="form-group">
-                <label class="form-label">Osoba kontaktowa *</label>
-                <input type="text" name="contactPerson" class="input" placeholder="Anna Zielińska" required />
+                <label class="form-label">Dzielnica</label>
+                <select name="district" class="select">${districtOptions}</select>
               </div>
               <div class="form-group">
-                <label class="form-label">Adres placówki *</label>
-                <input type="text" name="address" class="input" placeholder="ul. Marszałkowska 10, Warszawa" required />
+                <label class="form-label">Hasło (opcjonalnie)</label>
+                <input type="password" name="password" class="input" placeholder="Możesz logować się samym kodem" />
               </div>
-            `
-                : ''
-            }
-
-            <div class="form-group">
-              <label class="form-label">Adres e-mail *</label>
-              <input type="email" name="email" class="input" placeholder="adres@domena.pl" required />
-            </div>
-            <div class="form-group">
-              <label class="form-label">Hasło (min. 6 znaków) *</label>
-              <input type="password" name="password" class="input" placeholder="Min. 6 znaków" minlength="6" required />
-            </div>
-            <div class="form-group">
-              <label class="form-label">Telefon</label>
-              <input type="tel" name="phone" class="input" placeholder="+48 600 123 456" />
-            </div>
-            <div class="form-group">
-              <label class="form-label">Dzielnica</label>
-              <select name="district" class="select">${districtOptions}</select>
-            </div>
-
-            ${
-              role === 'volunteer'
-                ? `
               <div class="form-group full">
-                <label class="form-label">Obszary wsparcia</label>
-                <div class="skill-chips">${skillChips}</div>
+                <label class="form-label">Dokładny adres (ukryty do czasu przyjęcia pomocy)</label>
+                <input type="text" name="address" class="input" placeholder="np. ul. Mokotowska 12 m. 4, Warszawa" />
               </div>
             `
                 : `
-              <div class="form-group full">
-                <label class="form-label">Opis placówki</label>
-                <textarea name="bio" class="textarea" placeholder="Krótki opis działalności i rodzaju potrzebnej pomocy"></textarea>
+              ${
+                role === 'institution'
+                  ? `
+                <div class="form-group">
+                  <label class="form-label">Typ placówki *</label>
+                  <select name="institutionType" class="select">${instTypeOptions}</select>
+                </div>
+                <div class="form-group">
+                  <label class="form-label">NIP lub KRS</label>
+                  <input type="text" name="nip" class="input" placeholder="525-000-11-22" />
+                </div>
+                <div class="form-group">
+                  <label class="form-label">Osoba kontaktowa *</label>
+                  <input type="text" name="contactPerson" class="input" placeholder="Anna Zielińska" required />
+                </div>
+                <div class="form-group">
+                  <label class="form-label">Adres placówki *</label>
+                  <input type="text" name="address" class="input" placeholder="ul. Marszałkowska 10, Warszawa" required />
+                </div>
+              `
+                  : ''
+              }
+
+              <div class="form-group">
+                <label class="form-label">Adres e-mail *</label>
+                <input type="email" name="email" class="input" placeholder="adres@domena.pl" required />
               </div>
+              <div class="form-group">
+                <label class="form-label">Hasło (min. 6 znaków) *</label>
+                <input type="password" name="password" class="input" placeholder="Min. 6 znaków" minlength="6" required />
+              </div>
+              <div class="form-group">
+                <label class="form-label">Telefon</label>
+                <input type="tel" name="phone" class="input" placeholder="+48 600 123 456" />
+              </div>
+              <div class="form-group">
+                <label class="form-label">Dzielnica</label>
+                <select name="district" class="select">${districtOptions}</select>
+              </div>
+
+              ${
+                role === 'volunteer'
+                  ? `
+                <div class="form-group full">
+                  <label class="form-label">Obszary wsparcia</label>
+                  <div class="skill-chips">${skillChips}</div>
+                </div>
+              `
+                  : `
+                <div class="form-group full">
+                  <label class="form-label">Opis placówki</label>
+                  <textarea name="bio" class="textarea" placeholder="Krótki opis działalności i rodzaju potrzebnej pomocy"></textarea>
+                </div>
+              `
+              }
             `
             }
           </div>
 
           <button type="submit" class="btn btn-primary btn-lg btn-block" style="margin-top:6px;">
-            ${role === 'institution' ? 'Utwórz konto instytucji' : 'Utwórz konto wolontariusza'}
+            ${
+              role === 'resident'
+                ? 'Wyślij kod i utwórz konto'
+                : role === 'institution'
+                ? 'Utwórz konto instytucji'
+                : 'Utwórz konto wolontariusza'
+            }
           </button>
         </form>
       `;
@@ -463,8 +710,84 @@ window.WoloViewsAuth = (function () {
     function bindEvents() {
       root.querySelectorAll('[data-panel-tab]').forEach((btn) => {
         btn.addEventListener('click', () => {
+          otpPending = null;
+          resetMode = null;
           panelTab = btn.dataset.panelTab;
           state.landingPanelTab = panelTab;
+          draw();
+        });
+      });
+
+      const forgotPwLink = document.getElementById('forgot-pw-link');
+      if (forgotPwLink) {
+        forgotPwLink.addEventListener('click', () => {
+          resetMode = { step: 'request' };
+          draw();
+        });
+      }
+
+      const resetCancelBtn = document.getElementById('pw-reset-cancel-btn');
+      if (resetCancelBtn) {
+        resetCancelBtn.addEventListener('click', () => {
+          resetMode = null;
+          draw();
+        });
+      }
+
+      const pwResetReqForm = document.getElementById('pw-reset-request-form');
+      if (pwResetReqForm) {
+        pwResetReqForm.addEventListener('submit', async (e) => {
+          e.preventDefault();
+          const errBoxEl = document.getElementById('auth-error-box');
+          if (errBoxEl) errBoxEl.innerHTML = '';
+          const fd = new FormData(pwResetReqForm);
+          try {
+            const res = await WoloAPI.requestPasswordReset(fd.get('email'));
+            resetMode = {
+              step: 'confirm',
+              pendingUserId: res.pendingUserId,
+              target: res.target,
+              demoCode: res.demoCode,
+            };
+            toast('Wysłaliśmy kod do zresetowania hasła.', 'info');
+            draw();
+          } catch (err) {
+            if (errBoxEl) errBoxEl.innerHTML = `<div class="form-error">${icon('alert-circle', 15)}<span>${esc(err.message)}</span></div>`;
+          }
+        });
+      }
+
+      const pwResetConfirmForm = document.getElementById('pw-reset-confirm-form');
+      if (pwResetConfirmForm && resetMode) {
+        pwResetConfirmForm.addEventListener('submit', async (e) => {
+          e.preventDefault();
+          const errBoxEl = document.getElementById('auth-error-box');
+          if (errBoxEl) errBoxEl.innerHTML = '';
+          const fd = new FormData(pwResetConfirmForm);
+          const pw1 = String(fd.get('pw1') || '');
+          const pw2 = String(fd.get('pw2') || '');
+          if (pw1 !== pw2) {
+            if (errBoxEl) errBoxEl.innerHTML = `<div class="form-error">${icon('alert-circle', 15)}<span>Hasła nie są takie same.</span></div>`;
+            return;
+          }
+          try {
+            const { user } = await WoloAPI.resetPassword({
+              pendingUserId: resetMode.pendingUserId,
+              code: fd.get('code'),
+              newPassword: pw1,
+            });
+            resetMode = null;
+            toast('Hasło zostało zresetowane. Zalogowano.', 'success');
+            await actions.onLoggedIn(user);
+          } catch (err) {
+            if (errBoxEl) errBoxEl.innerHTML = `<div class="form-error">${icon('alert-circle', 15)}<span>${esc(err.message)}</span></div>`;
+          }
+        });
+      }
+
+      root.querySelectorAll('[data-login-method]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          loginMethod = btn.dataset.loginMethod;
           draw();
         });
       });
@@ -480,7 +803,7 @@ window.WoloViewsAuth = (function () {
 
       root.querySelectorAll('[data-showcase-task]').forEach((card) => {
         card.addEventListener('click', () => {
-          toast('Zaloguj się jako Wolontariusz na pasku testowym, aby przyjąć to zadanie.', 'info');
+          toast('Zaloguj się lub utwórz konto wolontariusza, aby przyjąć to zadanie.', 'info');
         });
       });
 
@@ -539,6 +862,73 @@ window.WoloViewsAuth = (function () {
         });
       }
 
+      const loginOtpForm = document.getElementById('login-otp-request-form');
+      if (loginOtpForm) {
+        loginOtpForm.addEventListener('submit', async (e) => {
+          e.preventDefault();
+          errBox.innerHTML = '';
+          const fd = new FormData(loginOtpForm);
+          try {
+            const res = await WoloAPI.requestLoginOtp({
+              identifier: fd.get('identifier'),
+            });
+            otpPending = { ...res, purpose: 'login' };
+            toast('Kod weryfikacyjny został wysłany.', 'info');
+            draw();
+          } catch (err) {
+            showError(err.message);
+          }
+        });
+      }
+
+      const otpVerifyForm = document.getElementById('otp-verify-form');
+      if (otpVerifyForm && otpPending) {
+        otpVerifyForm.addEventListener('submit', async (e) => {
+          e.preventDefault();
+          errBox.innerHTML = '';
+          const fd = new FormData(otpVerifyForm);
+          try {
+            const { user } = await WoloAPI.verifyOtp({
+              pendingUserId: otpPending.pendingUserId,
+              code: fd.get('code'),
+              purpose: otpPending.purpose,
+            });
+            otpPending = null;
+            toast(`Potwierdzono kod i zalogowano: ${user.name}`, 'success');
+            await actions.onLoggedIn(user);
+          } catch (err) {
+            showError(err.message);
+          }
+        });
+      }
+
+      const otpBackBtn = document.getElementById('otp-back-btn');
+      if (otpBackBtn) {
+        otpBackBtn.addEventListener('click', () => {
+          otpPending = null;
+          draw();
+        });
+      }
+
+      const otpResendBtn = document.getElementById('otp-resend-btn');
+      if (otpResendBtn && otpPending) {
+        otpResendBtn.addEventListener('click', async () => {
+          try {
+            const res = await WoloAPI.resendOtp({
+              pendingUserId: otpPending.pendingUserId,
+              channel: otpPending.channel,
+              purpose: otpPending.purpose,
+            });
+            otpPending.demoCode = res.demoCode;
+            otpPending.delivered = res.delivered;
+            toast('Wysłano nowy 6-cyfrowy kod.', 'info');
+            draw();
+          } catch (err) {
+            toast(err.message, 'error');
+          }
+        });
+      }
+
       const regForm = document.getElementById('register-form');
       if (regForm) {
         regForm.addEventListener('submit', async (e) => {
@@ -560,7 +950,14 @@ window.WoloViewsAuth = (function () {
             bio: fd.get('bio'),
           };
           try {
-            const { user } = await WoloAPI.register(payload);
+            const res = await WoloAPI.register(payload);
+            if (res.requiresOtp) {
+              otpPending = { ...res, purpose: 'register' };
+              toast('Wysłaliśmy 6-cyfrowy kod potwierdzający.', 'info');
+              draw();
+              return;
+            }
+            const { user } = res;
             toast(
               regRole === 'institution'
                 ? 'Konto instytucji utworzone. Wniosek trafił do weryfikacji administratora.'
@@ -581,6 +978,7 @@ window.WoloViewsAuth = (function () {
       const markers = (meta.previewRequests || []).map((r) => ({
         id: r.id,
         location: r.location,
+        category: r.category,
         icon: r.categoryMeta?.icon || 'building',
         urgency: r.urgency,
         status: r.status,

@@ -1,5 +1,5 @@
 window.WoloViewsAdmin = (function () {
-  const { esc, initials, statusMeta, urgencyMeta, roleLabel, formatDateTime, timeAgo, toast, openModal, mountChat } = window.WoloUI;
+  const { esc, initials, statusMeta, urgencyMeta, roleLabel, formatDateTime, timeAgo, toast, openModal, mountChat, mountAccountSettingsExtras } = window.WoloUI;
   const { icon } = window.WoloIcons;
 
   function render(root, state, actions) {
@@ -12,6 +12,8 @@ window.WoloViewsAdmin = (function () {
     const tab = state.activeTab || 'overview';
     if (tab === 'users') return renderUsers(root, data, state, actions);
     if (tab === 'missions') return renderMissions(root, data, state, actions);
+    if (tab === 'problems') return renderProblems(root, data, state, actions);
+    if (tab === 'settings') return renderAdminSettings(root, state.user, actions);
     if (tab === 'logs') return renderLogs(root, data, actions);
 
     const { kpis, categoryCounts, pendingInstitutions, requests } = data;
@@ -21,7 +23,7 @@ window.WoloViewsAdmin = (function () {
       <div class="container">
         <div class="section-bar">
           <div>
-            <h2>Nadzór operacyjny WoloGo</h2>
+            <h2>Nadzór operacyjny WolontarJuż</h2>
             <p>Weryfikacja podmiotów publicznych, monitoring otwartych zadań i statystyki miejskie.</p>
           </div>
           <button type="button" class="btn btn-outline btn-sm" id="admin-reset-demo-btn">
@@ -344,6 +346,8 @@ window.WoloViewsAdmin = (function () {
               <option value="przyjete" ${statusFilter === 'przyjete' ? 'selected' : ''}>Przypisane</option>
               <option value="w_drodze" ${statusFilter === 'w_drodze' ? 'selected' : ''}>W drodze</option>
               <option value="na_miejscu" ${statusFilter === 'na_miejscu' ? 'selected' : ''}>Na miejscu</option>
+              <option value="do_potwierdzenia" ${statusFilter === 'do_potwierdzenia' ? 'selected' : ''}>Czeka na potwierdzenie</option>
+              <option value="sporne" ${statusFilter === 'sporne' ? 'selected' : ''}>Zgłoszono problem</option>
               <option value="zakonczone" ${statusFilter === 'zakonczone' ? 'selected' : ''}>Zakończone</option>
               <option value="anulowane" ${statusFilter === 'anulowane' ? 'selected' : ''}>Anulowane</option>
             </select>
@@ -376,8 +380,13 @@ window.WoloViewsAdmin = (function () {
                         <td><span class="badge ${urg.cls}">${urg.label}</span></td>
                         <td><span class="badge ${st.cls}">${st.label}</span></td>
                         <td>
-                          <div style="display:flex;gap:6px;">
+                          <div style="display:flex;gap:6px;flex-wrap:wrap;">
                             <button type="button" class="btn btn-outline btn-sm" data-inspect-req="${r.id}">Szczegóły</button>
+                            ${
+                              ['do_potwierdzenia', 'sporne'].includes(r.status)
+                                ? `<button type="button" class="btn btn-emerald btn-sm" data-force-complete="${r.id}">Zatwierdź godziny</button>`
+                                : ''
+                            }
                             ${
                               !['zakonczone', 'anulowane'].includes(r.status)
                                 ? `<button type="button" class="btn btn-danger btn-sm" data-cancel-req="${r.id}">Anuluj</button>`
@@ -419,6 +428,124 @@ window.WoloViewsAdmin = (function () {
         }
       });
     });
+
+    root.querySelectorAll('[data-force-complete]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        try {
+          await WoloAPI.updateRequestStatus(btn.dataset.forceComplete, 'zakonczone');
+          toast('Zlecenie oznaczone jako zrealizowane — naliczono godziny wolontariuszowi.', 'success');
+          await actions.refreshAll();
+        } catch (err) {
+          toast(err.message, 'error');
+        }
+      });
+    });
+  }
+
+  function renderProblems(root, data, state, actions) {
+    const problems = data.problems || [];
+    root.innerHTML = `
+      <div class="container">
+        <div class="panel">
+          <div class="panel-header">
+            <span class="panel-title">${icon('alert-triangle', 15)} Zgłoszone problemy i uwagi (${problems.length})</span>
+            <span class="badge ${problems.some((p) => p.status === 'otwarty') ? 'badge-amber' : 'badge-emerald'}">
+              ${problems.filter((p) => p.status === 'otwarty').length} otwartych
+            </span>
+          </div>
+          ${
+            problems.length
+              ? `<div class="table-wrap">
+                  <table class="data-table">
+                    <thead>
+                      <tr>
+                        <th>Data</th>
+                        <th>Zgłaszający</th>
+                        <th>Temat / Powiązane zadanie</th>
+                        <th>Opis problemu / uwagi</th>
+                        <th>Status</th>
+                        <th>Operacje</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      ${problems
+                        .map(
+                          (p) => `
+                          <tr>
+                            <td style="white-space:nowrap;color:var(--ink-muted);font-size:12px;">${formatDateTime(p.createdAt)}</td>
+                            <td>
+                              <strong>${esc(p.authorName)}</strong>
+                              <div><span class="mono-tag">${roleLabel(p.authorRole)}</span></div>
+                            </td>
+                            <td>
+                              <strong>${esc(p.subject)}</strong>
+                              ${
+                                p.requestId
+                                  ? `<div style="margin-top:4px;">
+                                       <button type="button" class="btn btn-ghost btn-sm" style="padding:2px 6px;" data-prob-req="${p.requestId}">
+                                         Zadanie: ${esc(p.requestTitle || p.requestId)} →
+                                       </button>
+                                     </div>`
+                                  : ''
+                              }
+                            </td>
+                            <td style="max-width:340px;line-height:1.5;">${esc(p.description)}</td>
+                            <td>
+                              <span class="badge ${p.status === 'otwarty' ? 'badge-amber' : 'badge-emerald'}">
+                                ${p.status === 'otwarty' ? 'Otwarte' : 'Rozwiązane'}
+                              </span>
+                            </td>
+                            <td>
+                              <button type="button" class="btn ${p.status === 'otwarty' ? 'btn-primary' : 'btn-outline'} btn-sm" data-resolve-prob="${p.id}">
+                                ${p.status === 'otwarty' ? 'Oznacz jako rozwiązane' : 'Otwórz ponownie'}
+                              </button>
+                            </td>
+                          </tr>
+                        `
+                        )
+                        .join('')}
+                    </tbody>
+                  </table>
+                </div>`
+              : `<div class="empty-state">Brak zgłoszonych problemów.</div>`
+          }
+        </div>
+      </div>
+    `;
+
+    root.querySelectorAll('[data-resolve-prob]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        try {
+          await WoloAPI.resolveProblem(btn.dataset.resolveProb);
+          toast('Zaktualizowano status zgłoszenia problemu.', 'success');
+          await actions.refreshAll();
+        } catch (err) {
+          toast(err.message, 'error');
+        }
+      });
+    });
+
+    root.querySelectorAll('[data-prob-req]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const req = data.requests.find((r) => r.id === btn.dataset.probReq);
+        if (req) inspectMissionModal(req, state.user);
+      });
+    });
+  }
+
+  function renderAdminSettings(root, user, actions) {
+    root.innerHTML = `
+      <div class="container" style="max-width:740px;">
+        <div class="section-bar">
+          <div>
+            <h2>Ustawienia konta administratora</h2>
+            <p>Dostępność interfejsu, zmiana hasła oraz pomoc techniczna.</p>
+          </div>
+        </div>
+        <div id="admin-settings-extras"></div>
+      </div>
+    `;
+    mountAccountSettingsExtras(document.getElementById('admin-settings-extras'), user, actions);
   }
 
   function inspectMissionModal(req, adminUser) {
